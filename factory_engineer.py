@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import traceback
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -127,9 +128,25 @@ class FactoryTicketQueue:
                 if isinstance(raw, dict) and isinstance(raw.get("tickets"), list):
                     self._data = raw
                 else:
-                    self._data = {"version": 1, "tickets": []}
-            except Exception:
+                    raise ValueError("Invalid factory queue JSON structure")
+            except Exception as exc:
+                backup_path = self.path.with_name(
+                    f"{self.path.stem}.corrupt-{int(time.time())}.json"
+                )
+                try:
+                    shutil.copy2(self.path, backup_path)
+                except Exception as backup_exc:
+                    print(
+                        f"[Factory] Could not read {self.path.name} ({exc}) and backup failed "
+                        f"({backup_exc}); refusing to overwrite."
+                    )
+                    raise
+                print(
+                    f"[Factory] Could not read {self.path.name} ({exc}); "
+                    f"backed up corrupt file to {backup_path.name} and starting fresh."
+                )
                 self._data = {"version": 1, "tickets": []}
+                self._write_atomic_unlocked()
             return self._data
 
     def _write_atomic_unlocked(self) -> None:

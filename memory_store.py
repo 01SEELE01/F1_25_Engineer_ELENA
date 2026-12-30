@@ -11,8 +11,10 @@ import gzip
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -212,8 +214,23 @@ class DriverMemoryStore:
 
                 self._data = data
             except Exception as exc:
-                print(f"[Memory] Could not read {self.path.name} ({exc}); starting fresh.")
+                backup_path = self.path.with_name(
+                    f"{self.path.stem}.corrupt-{int(time.time())}.json"
+                )
+                try:
+                    shutil.copy2(self.path, backup_path)
+                except Exception as backup_exc:
+                    print(
+                        f"[Memory] Could not read {self.path.name} ({exc}) and backup failed "
+                        f"({backup_exc}); refusing to overwrite."
+                    )
+                    raise
+                print(
+                    f"[Memory] Could not read {self.path.name} ({exc}); "
+                    f"backed up corrupt file to {backup_path.name} and starting fresh."
+                )
                 self._data = _default_memory()
+                self._write_atomic_unlocked()
             return self._data
 
     def _write_atomic_unlocked(self) -> None:
@@ -466,9 +483,25 @@ class TrackPBStore:
                 if isinstance(raw, dict) and isinstance(raw.get("tracks"), dict):
                     self._data = raw
                 else:
-                    self._data = {"version": 1, "tracks": {}}
-            except Exception:
+                    raise ValueError("Invalid track PBs JSON structure")
+            except Exception as exc:
+                backup_path = self.path.with_name(
+                    f"{self.path.stem}.corrupt-{int(time.time())}.json"
+                )
+                try:
+                    shutil.copy2(self.path, backup_path)
+                except Exception as backup_exc:
+                    print(
+                        f"[TrackPB] Could not read {self.path.name} ({exc}) and backup failed "
+                        f"({backup_exc}); refusing to overwrite."
+                    )
+                    raise
+                print(
+                    f"[TrackPB] Could not read {self.path.name} ({exc}); "
+                    f"backed up corrupt file to {backup_path.name} and starting fresh."
+                )
                 self._data = {"version": 1, "tracks": {}}
+                self._write_atomic_unlocked()
             return self._data
 
     def _write_atomic_unlocked(self) -> None:

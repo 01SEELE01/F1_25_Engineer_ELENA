@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 import socket
 import struct
+import tempfile
 import time
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from google import genai
@@ -36,6 +39,7 @@ from audio_engine import (
 )
 from config import APP_VERSION_LABEL, AppConfig
 from factory_engineer import BackupManager, FactoryTicketQueue, test_marco_endpoint
+from live.tools import TOOLS, ToolContext, build_gemini_tools, dispatch
 from llm_helpers import load_persona_instruction
 from memory_store import (
     DriverMemoryStore,
@@ -71,10 +75,11 @@ async def _run_single_session_preflight(
     gemini_tools: list[types.Tool],
     system_instruction: str,
     make_live_config_fn: Callable[..., types.LiveConnectConfig],
-    get_enriched_memory_fn: Callable[..., dict[str, Any]],
+    get_enriched_memory_fn: Callable[..., dict[str, Any]] | None = None,
     memory: DriverMemoryStore,
     pb_store: TrackPBStore,
     bridge: TelemetryBridge,
+    factory_queue: FactoryTicketQueue | None = None,
 ) -> tuple[bool, list[str]]:
     """Automated 3-turn multi-turn + tool-calling + keepalive + memory retention test on ONE WebSocket."""
     warnings_out: list[str] = []
@@ -85,32 +90,18 @@ async def _run_single_session_preflight(
     reconnects = 0
     turn3_audio: list[bytes] = []
 
-    async def _execute_test_tool(fc_name: str, fc_args: dict[str, Any]) -> str:
-        if fc_name == "get_race_snapshot":
-            return await bridge.get_race_snapshot(str(fc_args.get("scope") or "player"))
-        if fc_name == "get_driver_memory":
-            track_arg = str(fc_args.get("track") or "").strip() or bridge.get_current_track()
-            inc_past = bool(fc_args.get("include_past_sessions", False))
-            return compact_json(
-                await asyncio.to_thread(
-                    get_enriched_memory_fn, memory, pb_store, cfg.png_data_dir, track_arg, inc_past
-                )
-            )
-        if fc_name == "inspect_controls_health":
-            return await bridge.inspect_controls_health()
-        if fc_name == "inspect_current_setup":
-            return await bridge.inspect_current_setup()
-        if fc_name == "ask_strategy_desk":
-            return compact_json(
-                {
-                    "status": "dispatched",
-                    "desk": "Strategy Desk",
-                    "instruction": f"Tell {cfg.driver_name} in 1 short sentence you're checking with the strategy desk.",
-                }
-            )
-        if fc_name == "save_driver_note":
-            return compact_json({"saved": True, "dry_run": True, "note": str(fc_args.get("note", ""))})
-        return await bridge.call_tool(fc_name, fc_args)
+    dry_ctx = ToolContext(
+        cfg=cfg,
+        telemetry=bridge,
+        memory=memory,
+        factory_queue=factory_queue,
+        controller=None,
+        engineer_name=cfg.engineer_name,
+        driver_name=cfg.driver_name,
+        dry_run=True,
+        mcp_fallback=bridge.call_tool,
+        pb_store=pb_store,
+    )
 
     async def _run_turn(session: Any, prompt_text: str, timeout_sec: float = 25.0) -> dict[str, Any]:
         nonlocal resume_handle_seen
@@ -124,12 +115,24 @@ async def _run_single_session_preflight(
         transcript_parts: list[str] = []
         tools_called: list[str] = []
         first_audio_ms: float | None = None
+        send_lock = asyncio.Lock()
+
+        async def _send_tool_resp(responses: list[types.FunctionResponse]) -> bool:
+            async with send_lock:
+                await session.send_tool_response(function_responses=responses)
+                return True
 
         async def _consume_until_turn_complete() -> None:
             nonlocal resume_handle_seen, first_audio_ms
             while True:
                 got_msg = False
-                pending_fcs: list[Any] = []
+                batch_resps: list[types.FunctionResponse] = []
+                in_flight: list[asyncio.Task[Any]] = []
+
+                async def _buffer_resp(resps: list[types.FunctionResponse]) -> bool:
+                    batch_resps.extend(resps)
+                    return True
+
                 async for msg in session.receive():
                     got_msg = True
                     upd = getattr(msg, "session_resumption_update", None)
@@ -137,7 +140,11 @@ async def _run_single_session_preflight(
                         resume_handle_seen = upd.new_handle
 
                     if msg.tool_call and msg.tool_call.function_calls:
-                        pending_fcs.extend(msg.tool_call.function_calls)
+                        for fc in msg.tool_call.function_calls:
+                            tools_called.append(fc.name)
+                            in_flight.append(
+                                asyncio.create_task(dispatch(dry_ctx, _buffer_resp, fc))
+                            )
 
                     sc = msg.server_content
                     if sc:
@@ -159,35 +166,10 @@ async def _run_single_session_preflight(
                 if not got_msg:
                     raise RuntimeError("WebSocket closed unexpectedly before turn_complete.")
 
-                if pending_fcs:
-                    unique_calls: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
-                    fc_sigs: list[tuple[Any, tuple[str, str]]] = []
-                    for fc in pending_fcs:
-                        fc_args = dict(fc.args or {})
-                        sig = (fc.name, compact_json(fc_args))
-                        fc_sigs.append((fc, sig))
-                        if sig not in unique_calls:
-                            unique_calls[sig] = (fc.name, fc_args)
-
-                    async def _run_unique(
-                        sig_key: tuple[str, str], name: str, args_d: dict[str, Any]
-                    ) -> tuple[tuple[str, str], str]:
-                        tools_called.append(name)
-                        return sig_key, await _execute_test_tool(name, args_d)
-
-                    results_pairs = await asyncio.gather(
-                        *(_run_unique(k, n, a) for k, (n, a) in unique_calls.items())
-                    )
-                    result_by_sig = dict(results_pairs)
-                    responses = [
-                        types.FunctionResponse(
-                            id=fc.id,
-                            name=fc.name,
-                            response={"result": result_by_sig[sig]},
-                        )
-                        for fc, sig in fc_sigs
-                    ]
-                    await session.send_tool_response(function_responses=responses)
+                if in_flight:
+                    await asyncio.gather(*in_flight)
+                    if batch_resps:
+                        await _send_tool_resp(batch_resps)
                     continue
 
                 if audio_chunks or not tools_called:
@@ -423,12 +405,22 @@ async def run_self_test(
         f"  persona.md         : Loaded ({len(persona_text)} chars, driver={cfg.driver_name}, "
         f"engineer={cfg.engineer_name}) -> {'OK' if persona_ok else 'FAILED'}"
     )
-    mem_ok, mem_msg = memory.verify_round_trip()
-    print(f"  driver_memory.json : {mem_msg} -> {'OK' if mem_ok else 'FAILED'}")
-    pb_ok, pb_msg = pb_store.verify_round_trip()
-    print(f"  track_pbs.json     : {pb_msg} -> {'OK' if pb_ok else 'FAILED'}")
-    q_ok, q_msg = factory_queue.verify_round_trip()
-    print(f"  factory_queue.json : {q_msg} -> {'OK' if q_ok else 'FAILED'}")
+    with tempfile.TemporaryDirectory(prefix="elena_preflight_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tmp_mem = DriverMemoryStore(tmp_root / "driver_memory.json")
+        mem_ok, mem_msg = tmp_mem.verify_round_trip()
+        mem_ok = mem_ok and isinstance(memory.get_memory(), dict)
+        print(f"  driver_memory.json : {mem_msg} (isolated dry-run) -> {'OK' if mem_ok else 'FAILED'}")
+
+        tmp_pb = TrackPBStore(tmp_root / "track_pbs.json")
+        pb_ok, pb_msg = tmp_pb.verify_round_trip()
+        pb_ok = pb_ok and isinstance(pb_store._data, dict)
+        print(f"  track_pbs.json     : {pb_msg} (isolated dry-run) -> {'OK' if pb_ok else 'FAILED'}")
+
+        tmp_q = FactoryTicketQueue(tmp_root / "factory_queue.json")
+        q_ok, q_msg = tmp_q.verify_round_trip()
+        q_ok = q_ok and isinstance(factory_queue._data, dict)
+        print(f"  factory_queue.json : {q_msg} (isolated dry-run) -> {'OK' if q_ok else 'FAILED'}")
     b_ok, b_msg = backups.verify_round_trip()
     print(f"  .backups/ snapshot : {b_msg} -> {'OK' if b_ok else 'FAILED'}")
 
@@ -526,33 +518,72 @@ async def run_self_test(
     if desk_ms >= 50.0:
         all_passed = False
 
+    prod_tools = build_gemini_tools(
+        include_strategy_tool=cfg.enable_strategy_helper,
+        driver_name=cfg.driver_name,
+    )
     registered_names = [
         fd.name
-        for tool in gemini_tools
-        for fd in (tool.function_declarations or [])
+        for tool_obj in prod_tools
+        for fd in (tool_obj.function_declarations or [])
         if fd.name
     ]
+    expected_names = [
+        name
+        for name, tool_def in TOOLS.items()
+        if not (tool_def.requires_strategy and not cfg.enable_strategy_helper)
+    ]
     expected_count = 9 if cfg.enable_strategy_helper else 8
-    required_tools = (
-        "get_race_snapshot",
-        "inspect_controls_health",
-        "inspect_current_setup",
-        "save_recommended_setup",
-        "inspect_game_screen",
-        "save_driver_note",
-        "get_driver_memory",
-        "send_to_factory",
-    ) + (("ask_strategy_desk",) if cfg.enable_strategy_helper else ())
-    missing = [name for name in required_tools if name not in registered_names]
+    missing = [name for name in expected_names if name not in registered_names]
     print(
         f"  Lean Gemini Live toolset ({len(registered_names)}/{expected_count}, down from 19): "
         f"{', '.join(registered_names)}"
     )
-    if missing or len(registered_names) != expected_count:
-        print(f"  ERROR: Toolset mismatch! missing={missing}, count={len(registered_names)}")
+    dry_run_ok = True
+    dry_ctx = ToolContext(
+        cfg=cfg,
+        telemetry=bridge,
+        memory=memory,
+        factory_queue=factory_queue,
+        controller=None,
+        engineer_name=cfg.engineer_name,
+        driver_name=cfg.driver_name,
+        dry_run=True,
+        mcp_fallback=bridge.call_tool,
+        pb_store=pb_store,
+    )
+    sample_args: dict[str, dict[str, Any]] = {
+        "get_race_snapshot": {"scope": "player"},
+        "inspect_controls_health": {},
+        "inspect_current_setup": {},
+        "save_recommended_setup": {"track": "Melbourne", "adjustments": "front wing +1"},
+        "inspect_game_screen": {"focus": "calibration"},
+        "save_driver_note": {"category": "setup", "note": "dry-run probe", "track": "Melbourne"},
+        "get_driver_memory": {"track": "Melbourne", "include_past_sessions": False},
+        "send_to_factory": {"kind": "feature", "summary": "dry-run probe", "details": "none", "priority": "normal"},
+        "ask_strategy_desk": {"question": "dry-run strategy check", "focus": "stint_math"},
+    }
+    sent_dry: list[types.FunctionResponse] = []
+
+    async def _collect_dry(responses: list[types.FunctionResponse]) -> bool:
+        sent_dry.extend(responses)
+        return True
+
+    for idx, t_name in enumerate(expected_names, start=1):
+        resp = await dispatch(
+            dry_ctx,
+            _collect_dry,
+            SimpleNamespace(id=f"dry-{idx}", name=t_name, args=sample_args.get(t_name, {})),
+        )
+        if not isinstance(resp.response, dict) or "error" in resp.response:
+            print(f"  ERROR: Dry-run dispatch failed for '{t_name}': {resp.response}")
+            dry_run_ok = False
+
+    if missing or len(registered_names) != expected_count or not dry_run_ok or len(sent_dry) != expected_count:
+        print(f"  ERROR: Toolset mismatch or dry-run failure! missing={missing}, count={len(registered_names)}")
         all_passed = False
     else:
-        print("  Lean Pit-Wall toolset verified -> OK")
+        print(f"  {len(registered_names)}/{expected_count} toolset verified (production registry + dry-run dispatch) -> OK")
 
     # 6. Marco endpoint check via shared resilient call_text_model
     print(f"\n[6/7] {cfg.factory_engineer_name} Factory Endpoint ({cfg.strategy_model}):")
@@ -573,13 +604,14 @@ async def run_self_test(
     print(f"\n[7/7] {cfg.engineer_name} Live 3-Turn Conversation, Tool & Keepalive Stability Test ({cfg.live_model}):")
     live_ok, live_warns = await _run_single_session_preflight(
         cfg=cfg,
-        gemini_tools=gemini_tools,
+        gemini_tools=prod_tools,
         system_instruction=system_instruction,
         make_live_config_fn=make_live_config_fn,
         get_enriched_memory_fn=get_enriched_memory_fn,
         memory=memory,
         pb_store=pb_store,
         bridge=bridge,
+        factory_queue=factory_queue,
     )
     warnings.extend(live_warns)
     if not live_ok:

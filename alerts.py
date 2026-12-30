@@ -28,6 +28,7 @@ class ProactiveAlertMonitor:
         self._wear65_armed: bool = True
         self._wear75_armed: bool = True
         self._saw_positive_fuel: bool = False
+        self._prev_session_ended: bool = False
 
     def _can_fire(self, key: str, now: float) -> bool:
         return (now - self._last_fired.get(key, 0.0)) >= self.cooldown_sec
@@ -39,6 +40,24 @@ class ProactiveAlertMonitor:
         """Return (urgent_alerts, normal_alerts)."""
         if not snap.active or snap.paused:
             return ([], [])
+
+        if snap.session_ended:
+            self._prev_session_ended = True
+            return ([], [])
+
+        if self._prev_session_ended:
+            # New session resumed after CHQF/SEND (SSTA/LGOT): reset per-session baselines cleanly
+            self._prev_session_ended = False
+            self._last_fired.clear()
+            self._prev_sc = "NONE"
+            self._prev_red_flag = False
+            self._prev_weather = ""
+            self._prev_fl_wing = 0
+            self._prev_fr_wing = 0
+            self._prev_floor = 0
+            self._wear65_armed = True
+            self._wear75_armed = True
+            self._saw_positive_fuel = False
 
         now = time.monotonic()
         urgent: list[str] = []
@@ -86,22 +105,49 @@ class ProactiveAlertMonitor:
                 normal.append(f"[RACE ALERT] Incoming rain forecast ({snap.incoming_rain_pct}% chance{eta}).")
                 self._mark_fired("rain_forecast", now)
 
-        # 3. Front wing / Floor damage (>= 5% jump)
+        # 3. Front wing / Floor damage (>= 10% floor and >= 5% jump; None = unreported)
         dmg_parts: list[str] = []
-        if snap.fl_wing_damage >= self._prev_fl_wing + 5:
+        if (
+            snap.fl_wing_damage is not None
+            and snap.fl_wing_damage >= 10
+            and snap.fl_wing_damage >= self._prev_fl_wing + 5
+        ):
             dmg_parts.append(f"front-left wing {snap.fl_wing_damage}%")
-        if snap.fr_wing_damage >= self._prev_fr_wing + 5:
+        if (
+            snap.fr_wing_damage is not None
+            and snap.fr_wing_damage >= 10
+            and snap.fr_wing_damage >= self._prev_fr_wing + 5
+        ):
             dmg_parts.append(f"front-right wing {snap.fr_wing_damage}%")
-        if snap.floor_damage >= self._prev_floor + 5:
+        if (
+            snap.floor_damage is not None
+            and snap.floor_damage >= 10
+            and snap.floor_damage >= self._prev_floor + 5
+        ):
             dmg_parts.append(f"floor {snap.floor_damage}%")
 
-        if dmg_parts and self._can_fire("aero_damage", now):
-            normal.append(f"[RACE ALERT] Aero damage detected: {', '.join(dmg_parts)}.")
+        announce = bool(dmg_parts) and self._can_fire("aero_damage", now)
+
+        if announce:
+            normal.append(
+                f"[RACE ALERT] Aero damage detected: {', '.join(dmg_parts)}."
+            )
             self._mark_fired("aero_damage", now)
 
-        self._prev_fl_wing = snap.fl_wing_damage
-        self._prev_fr_wing = snap.fr_wing_damage
-        self._prev_floor = snap.floor_damage
+        if announce:
+            if snap.fl_wing_damage is not None:
+                self._prev_fl_wing = snap.fl_wing_damage
+            if snap.fr_wing_damage is not None:
+                self._prev_fr_wing = snap.fr_wing_damage
+            if snap.floor_damage is not None:
+                self._prev_floor = snap.floor_damage
+        elif not dmg_parts:
+            if snap.fl_wing_damage is not None:
+                self._prev_fl_wing = min(self._prev_fl_wing, snap.fl_wing_damage)
+            if snap.fr_wing_damage is not None:
+                self._prev_fr_wing = min(self._prev_fr_wing, snap.fr_wing_damage)
+            if snap.floor_damage is not None:
+                self._prev_floor = min(self._prev_floor, snap.floor_damage)
 
         # 4. Worst tyre wear crossing 65% or 75%
         worst_corner, worst_wear = snap.max_tyre_wear

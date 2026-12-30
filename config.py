@@ -13,8 +13,8 @@ from dotenv import load_dotenv
 from audio_engine import resolve_audio_device
 from wheel_input import PTTBinding
 
-APP_VERSION = "0.2.4-beta"
-APP_VERSION_LABEL = "v0.2.4 (Early Beta)"
+APP_VERSION = "0.2.5-beta"
+APP_VERSION_LABEL = "v0.2.5 (Early Beta)"
 PLACEHOLDER_KEYS = {"", "paste_your_key_here", "your_gemini_api_key_here"}
 _SECRET_KEYS = {"GEMINI_API_KEY"}
 
@@ -321,7 +321,10 @@ def load_config(project_dir: Path, *, sync_env: bool = True) -> AppConfig:
         auto_wheel_check_on_start=_env_bool("AUTO_WHEEL_CHECK_ON_START", True),
         auto_lap_callouts=_env_bool("AUTO_LAP_CALLOUTS", True),
         auto_learn_on_exit=_env_bool("AUTO_LEARN_ON_EXIT", True),
-        auto_factory_on_exit=(False if getattr(sys, "frozen", False) else _env_bool("AUTO_FACTORY_ON_EXIT", True)),
+        auto_factory_on_exit=(
+            False if getattr(sys, "frozen", False)
+            else _env_bool("AUTO_FACTORY_ON_EXIT", False)
+        ),
         memory_path=memory_path,
         track_pbs_path=project_dir / "track_pbs.json",
         queue_path=project_dir / "factory_queue.json",

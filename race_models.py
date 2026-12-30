@@ -56,7 +56,7 @@ def _is_race(session_type: str) -> bool:
 
 
 def format_gap_spoken(gap_s: float | None) -> str:
-    """Format gaps unambiguously so voice models never misread 0.1s as 'one second'."""
+    """Format gaps unambiguously so voice models never misread 0.1s as 'one second' or 1.5s as 'fifteen seconds'."""
     if gap_s is None or not math.isfinite(gap_s) or gap_s <= 0.0:
         return ""
     tenths = int(round(gap_s * 10.0))
@@ -65,6 +65,12 @@ def format_gap_spoken(gap_s: float | None) -> str:
     if tenths < 10:
         unit = "tenth" if tenths == 1 else "tenths"
         return f"{tenths / 10.0:.1f}s ({tenths} {unit})"
+    if tenths < 100:
+        whole, frac = divmod(tenths, 10)
+        if frac == 0:
+            unit = "second" if whole == 1 else "seconds"
+            return f"{whole}.0s ({whole} {unit})"
+        return f"{whole}.{frac}s ({whole} point {frac} seconds)"
     return f"{gap_s:.1f}s"
 
 
@@ -81,6 +87,8 @@ class PitWallModelEngine:
         self.track: str = ""
         self.session_type: str = ""
         self.session_uid: int = 0
+        self.formula: str = "Unknown"
+        self.has_ers: bool | None = None
         self._last_lap_seen: int = 0
         self._prev_wear: dict[str, float] = {}
         self._wear_rates_by_wheel: dict[str, list[float]] = {w: [] for w in WHEEL_ORDER}
@@ -94,6 +102,8 @@ class PitWallModelEngine:
 
     def reset(self) -> None:
         """Clear all rolling lap-over-lap deltas cleanly."""
+        self.formula = "Unknown"
+        self.has_ers = None
         self._last_lap_seen = 0
         self._prev_wear = {}
         self._wear_rates_by_wheel = {w: [] for w in WHEEL_ORDER}
@@ -110,8 +120,12 @@ class PitWallModelEngine:
         track: str,
         session_type: str = "",
         session_uid: int = 0,
+        *,
+        formula: str = "",
+        has_ers: bool | None = None,
     ) -> None:
         """Reset engine state on track, session_type, or session_uid change."""
+        session_type = (session_type or "").strip().lower()
         should_reset = (
             bool(track and track != self.track)
             or bool(session_type and session_type != self.session_type)
@@ -132,6 +146,16 @@ class PitWallModelEngine:
                 self.session_type = session_type
             if session_uid:
                 self.session_uid = int(session_uid)
+
+        norm_formula = (formula or "").strip()
+        if norm_formula and norm_formula.lower() != "unknown":
+            self.formula = norm_formula
+        elif not self.formula:
+            self.formula = "Unknown"
+        if has_ers is not None:
+            self.has_ers = bool(has_ers)
+        elif norm_formula and norm_formula.lower() != "unknown":
+            self.has_ers = norm_formula.lower() != "f2"
 
     def _update_lap_deltas(
         self,
@@ -486,10 +510,23 @@ class PitWallModelEngine:
     def _model_ers(
         self,
         *,
-        battery_pct: float | None,
-        gap_behind_s: float | None,
-        is_race: bool,
+        battery_pct: float | None = None,
+        gap_behind_s: float | None = None,
+        is_race: bool = False,
+        has_ers: bool | None = None,
     ) -> dict[str, Any]:
+        eff_has_ers = (self.has_ers if has_ers is None else bool(has_ers)) is not False
+        if not eff_has_ers:
+            return {
+                "verdict": "F2 car (no ERS)",
+                "status": "not_applicable",
+                "note": "F2 car (no ERS)",
+                "battery_pct": None,
+                "state": "not_applicable",
+                "tactical_readiness": "not_applicable",
+                "overtake_ready": False,
+                "save_for_defense": False,
+            }
         if battery_pct is None or not math.isfinite(float(battery_pct)):
             return {
                 "verdict": "No ERS data yet",
@@ -707,6 +744,7 @@ class PitWallModelEngine:
             "needs_repair_box": needs_repair_box,
             "fl_wing_pct": fl_w,
             "fr_wing_pct": fr_w,
+            "rear_wing_pct": r_w,
             "floor_pct": floor,
             "issues": issues,
         }
@@ -764,15 +802,25 @@ class PitWallModelEngine:
     def _model_overtake_defense(
         self,
         *,
-        gaps: dict[str, Any],
-        ers: dict[str, Any],
-        tyre_wear: dict[str, Any],
-        track: str,
-        lap: int,
-        total_laps: int | None,
-        is_race: bool,
-        is_tt: bool,
+        gaps: dict[str, Any] | None = None,
+        ers: dict[str, Any] | None = None,
+        tyre_wear: dict[str, Any] | None = None,
+        track: str = "",
+        lap: int = 0,
+        total_laps: int | None = None,
+        is_race: bool = True,
+        is_tt: bool = False,
+        has_ers: bool | None = None,
     ) -> dict[str, Any]:
+        gaps = gaps or {}
+        ers = ers or {}
+        tyre_wear = tyre_wear or {}
+        eff_has_ers = ((self.has_ers if has_ers is None else bool(has_ers)) is not False) and (
+            ers.get("status") != "not_applicable"
+        )
+        f2_meta: dict[str, Any] = (
+            {"status": "not_applicable", "note": "F2 car (no ERS)"} if not eff_has_ers else {}
+        )
         if is_tt:
             return {
                 "verdict": "Time Trial — solo run",
@@ -780,6 +828,7 @@ class PitWallModelEngine:
                 "laps_to_drs": None,
                 "target_lap": None,
                 "overtake_zone": None,
+                **f2_meta,
             }
         if not is_race:
             return {
@@ -788,6 +837,7 @@ class PitWallModelEngine:
                 "laps_to_drs": None,
                 "target_lap": None,
                 "overtake_zone": None,
+                **f2_meta,
             }
 
         ga = gaps.get("gap_ahead_s")
@@ -796,8 +846,8 @@ class PitWallModelEngine:
         gb_spoken = str(gaps.get("gap_behind_spoken") or "")
         closing_a = gaps.get("closing_rate_ahead_s_per_lap") or 0.0
         closing_b = gaps.get("closing_rate_behind_s_per_lap") or 0.0
-        ers_pct = ers.get("battery_pct")
-        ers_ready = bool(ers.get("overtake_ready", False))
+        ers_pct = ers.get("battery_pct") if eff_has_ers else None
+        ers_ready = bool(ers.get("overtake_ready", False)) if eff_has_ers else False
         worst_wear = tyre_wear.get("worst_wear_pct") or 0.0
         overtake_zone = get_primary_overtake_zone(track)
 
@@ -829,12 +879,12 @@ class PitWallModelEngine:
             and (ga <= 1.0 or closing_a >= 0.15)
             and within_race_distance
         )
-        can_attack = (hunting_ahead or close_attack) and (ers_ready or ers_pct is None) and worst_wear < 68.0
+        can_attack = (hunting_ahead or close_attack) and (not eff_has_ers or ers_ready or ers_pct is None) and worst_wear < 68.0
 
         # Immediate sub-second defense always takes priority over attacking
         if under_attack and (not can_attack or (gb is not None and gb <= 0.8)):
             rate_txt = f", closing {closing_b:.2f}s/lap" if closing_b >= 0.08 else ""
-            ers_txt = f" — deploy/save ERS ({ers_pct:.0f}%)" if ers_pct is not None else ""
+            ers_txt = f" — deploy/save ERS ({ers_pct:.0f}%)" if (eff_has_ers and ers_pct is not None) else ""
             return {
                 "verdict": f"DEFEND — car behind at {gb_spoken}{rate_txt}{ers_txt}",
                 "action": "defend",
@@ -843,10 +893,11 @@ class PitWallModelEngine:
                 "overtake_zone": overtake_zone,
                 "gap_behind_spoken": gb_spoken,
                 "ers_ready": ers_ready,
+                **f2_meta,
             }
 
         if can_attack:
-            ers_txt = f" (ERS {ers_pct:.0f}%)" if ers_pct is not None else ""
+            ers_txt = f" (ERS {ers_pct:.0f}%)" if (eff_has_ers and ers_pct is not None) else ""
             if ga is not None and ga <= 1.0:
                 verdict = (
                     f"OVERTAKE OPPORTUNITY — inside DRS now ({ga_spoken}) — "
@@ -872,6 +923,7 @@ class PitWallModelEngine:
                 "overtake_zone": overtake_zone,
                 "gap_ahead_spoken": ga_spoken,
                 "ers_ready": ers_ready,
+                **f2_meta,
             }
 
         return {
@@ -881,6 +933,7 @@ class PitWallModelEngine:
             "target_lap": target_lap,
             "overtake_zone": overtake_zone,
             "ers_ready": ers_ready,
+            **f2_meta,
         }
 
     def _estimate_rejoin_traffic(
@@ -976,11 +1029,36 @@ class PitWallModelEngine:
         laps_to_cliff = tyre_wear.get("laps_to_cliff")
         ga = gaps.get("gap_ahead_s")
         ga_spoken = str(gaps.get("gap_ahead_spoken") or "")
+        max_aero_dmg = max(
+            int(car_health.get("fl_wing_pct") or 0),
+            int(car_health.get("fr_wing_pct") or 0),
+            int(car_health.get("rear_wing_pct") or 0),
+            int(car_health.get("floor_pct") or 0),
+        )
+        severe_aero_30 = max_aero_dmg >= 30
+        is_short_sprint = total_laps is not None and 0 < int(total_laps) <= 5
         puncture_or_critical = bool(
             car_health.get("severe_wing_damage")
             or car_health.get("needs_repair_box")
             or worst_wear >= TYRE_PUNCTURE_PCT
+            or (is_short_sprint and severe_aero_30)
         )
+
+        # SHORT SPRINT GUARD (<= 5 laps): never recommend discretionary pit stop on healthy tyres
+        if is_short_sprint and not (puncture_or_critical or severe_aero_30 or worst_wear >= TYRE_CLIFF_PCT):
+            return {
+                "verdict": f"STAY OUT — {total_laps}-lap sprint (no pit stop needed on healthy tyres)",
+                "action": "stay_out",
+                "box_allowed": False,
+                "pit_loss_s": pit_loss_s,
+                "sc_discount_s": sc_discount_s,
+                "rejoin_pos": rejoin_pos,
+                "rejoin_traffic": rejoin_traffic,
+                "undercut_feasible": False,
+                "overcut_feasible": False,
+                "ideal_lap": pit_window.get("ideal_lap"),
+                "latest_lap": pit_window.get("latest_lap"),
+            }
 
         # HARD RULE: Never call Box with <= 2 laps remaining unless puncture or severe wing damage
         if laps_rem is not None and laps_rem <= 2 and not puncture_or_critical:
@@ -1087,6 +1165,8 @@ class PitWallModelEngine:
         track: str = "",
         session_type: str = "",
         session_uid: int = 0,
+        formula: str = "",
+        has_ers: bool | None = None,
         lap: int = 0,
         total_laps: int | None = None,
         laps_remaining: int | None = None,
@@ -1105,7 +1185,13 @@ class PitWallModelEngine:
         current_lap_last_zone: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run all 10 deterministic models (Tier 1 -> Tier 2) and return {'brief', 'models'}."""
-        self.configure_session(track, session_type, session_uid)
+        self.configure_session(
+            track,
+            session_type,
+            session_uid,
+            formula=formula,
+            has_ers=has_ers,
+        )
 
         eff_track = track or self.track
         eff_sess = session_type or self.session_type
@@ -1174,6 +1260,7 @@ class PitWallModelEngine:
             battery_pct=ers_d.get("battery_pct"),
             gap_behind_s=gap_behind_s if is_race else None,
             is_race=is_race,
+            has_ers=self.has_ers,
         )
         m_gaps = self._model_gaps(
             gap_ahead_s=gap_ahead_s,
@@ -1200,6 +1287,7 @@ class PitWallModelEngine:
             total_laps=eff_total_laps,
             is_race=is_race,
             is_tt=is_tt,
+            has_ers=self.has_ers,
         )
         m_pit_strategy = self._model_pit_strategy(
             tyre_wear=m_tyre_wear,
@@ -1236,6 +1324,8 @@ class PitWallModelEngine:
         self._last_output = {
             "track": eff_track or "Unknown",
             "session_type": "Time Trial" if is_tt else (eff_sess or "Unknown"),
+            "formula": self.formula or "Unknown",
+            "has_ers": self.has_ers,
             "lap": int(lap or 0) or None,
             "total_laps": eff_total_laps,
             "laps_remaining": eff_laps_rem,

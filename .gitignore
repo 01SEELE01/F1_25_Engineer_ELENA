@@ -19,4 +19,7 @@ dist/
 .build_venv/
 *.spec
 *.zip
+persona.proposed.md
+*.corrupt-*.json
+.pytest_cache/
 

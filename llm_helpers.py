@@ -64,14 +64,18 @@ async def call_text_model(
             resp = await client.post(INTERACTIONS_URL, headers=headers, json=payload)
             resp.raise_for_status()
             body = resp.json()
-            outputs = body.get("outputs") or []
-            texts: list[str] = []
-            for item in outputs:
-                if isinstance(item, dict) and item.get("text"):
-                    texts.append(str(item["text"]))
-            if texts:
-                return "\n".join(texts).strip()
-            return compact_json(body, max_chars=2000)
+            texts = [
+                block["text"]
+                for step in body.get("steps") or []
+                if isinstance(step, dict) and step.get("type") == "model_output"
+                for block in step.get("content") or []
+                if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+            ]
+
+            if not texts:
+                raise RuntimeError(f"No model_output text (keys: {sorted(body)})")
+
+            return "\n".join(texts).strip()
         except Exception as exc:
             last_exc = exc
 
@@ -162,6 +166,67 @@ Strict Data Integrity, Zero Bluffing & Tool Honesty:
 # ---------------------------------------------------------------------------
 
 
+_F2_PROHIBITED_RE = re.compile(
+    r"\b(ers|mgu-?k|mgu-?h|harvest(?:ing)?|deploy(?:ing|ment)?|hotlap|overtake\s+mode|battery\s+(?:deploy|harvest|mode|charge)|on-throttle\s+diff|off-throttle\s+diff|diff(?:erential)?/ers)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def sanitize_f2_recommendation(text: str, *, has_ers: bool) -> str:
+    """Ensure F2 strategy recommendations never surface F1-only ERS/diff-mode instructions."""
+    if has_ers or not text:
+        return text
+
+    # Split into sentences/lines and keep only F2-compatible guidance
+    kept_segments: list[str] = []
+    for raw_line in text.splitlines():
+        parts = re.split(r"(?<=[.!?])\s+", raw_line.strip())
+        clean_parts: list[str] = []
+        for part in parts:
+            if not part:
+                continue
+            if _F2_PROHIBITED_RE.search(part):
+                # Keep any non-prohibited clause separated by semicolons or 'and'
+                clauses = re.split(r"\s*(?:;|,\s+and\s+|\s+and\s+)\s*", part)
+                safe_clauses = [c.strip(" ,;-") for c in clauses if c.strip() and not _F2_PROHIBITED_RE.search(c)]
+                if safe_clauses:
+                    clean_parts.append("; ".join(safe_clauses).rstrip(".") + ".")
+            else:
+                clean_parts.append(part)
+        if clean_parts:
+            kept_segments.append(" ".join(clean_parts))
+
+    cleaned = "\n".join(kept_segments).strip()
+    if cleaned and not _F2_PROHIBITED_RE.search(cleaned):
+        return cleaned
+    return "F2 car (no ERS): hold current race plan and focus on tyre management, brake bias, and clean exits."
+
+
+def _detect_f2_from_context(
+    formula: str,
+    has_ers: bool | None,
+    pit_wall_models: str,
+    telemetry_context: str,
+) -> tuple[str, bool]:
+    eff_formula = (formula or "").strip()
+    eff_has_ers = has_ers
+    for blob in (pit_wall_models, telemetry_context):
+        if not blob:
+            continue
+        try:
+            parsed = json.loads(blob)
+        except Exception:
+            continue
+        if isinstance(parsed, dict):
+            if not eff_formula and parsed.get("formula"):
+                eff_formula = str(parsed["formula"])
+            if eff_has_ers is None and "has_ers" in parsed and isinstance(parsed["has_ers"], bool):
+                eff_has_ers = parsed["has_ers"]
+    if eff_has_ers is None:
+        eff_has_ers = eff_formula.lower() != "f2"
+    return (eff_formula or ("F2" if not eff_has_ers else "")), bool(eff_has_ers)
+
+
 async def consult_strategy_helper(
     api_key: str,
     model: str,
@@ -171,17 +236,37 @@ async def consult_strategy_helper(
     pit_wall_models: str = "",
     parc_ferme: bool = False,
     one_line: bool = False,
+    formula: str = "",
+    has_ers: bool | None = None,
 ) -> str:
+    eff_formula, eff_has_ers = _detect_f2_from_context(
+        formula, has_ers, pit_wall_models, telemetry_context
+    )
     style_rule = (
         "Return ONE ultra-concise engineering sentence (max 22 words) with concrete numbers, clicks, or corner action."
         if one_line
         else "Return ultra-concise, concrete strategy numbers (1-3 short bullet points or sentences max)."
     )
-    pf_rule = (
-        "\nPARC FERME ACTIVE: Car setup is locked. Recommend ONLY legal in-car adjustments "
-        "(brake bias %, on/off diff %, ERS mode, engine braking, or driving line/tyre temp prep). "
-        "NEVER suggest changing wings, suspension, camber, toe, ARB, or ride height."
-        if parc_ferme
+    if parc_ferme and not eff_has_ers:
+        pf_rule = (
+            "\nPARC FERME ACTIVE (F2 CAR): Car setup is locked and this is an F2 car with NO ERS. "
+            "Recommend ONLY legal F2 adjustments (brake bias %, driving line, or tyre temp prep). "
+            "NEVER suggest ERS modes, differential/ERS settings, wings, suspension, camber, toe, ARB, or ride height."
+        )
+    elif parc_ferme:
+        pf_rule = (
+            "\nPARC FERME ACTIVE: Car setup is locked. Recommend ONLY legal in-car adjustments "
+            "(brake bias %, on/off diff %, ERS mode, engine braking, or driving line/tyre temp prep). "
+            "NEVER suggest changing wings, suspension, camber, toe, ARB, or ride height."
+        )
+    else:
+        pf_rule = ""
+    f2_rule = (
+        f"\nVEHICLE CAPABILITY RESTRICTION: Current formula is {eff_formula or 'F2'} (has_ers=false). "
+        "F2 cars do NOT have F1 ERS. NEVER recommend deploying ERS, harvesting ERS, changing ERS modes, "
+        "or F1-only differential/ERS adjustments. Focus strictly on valid F2 race strategy, tyres, pit timing, "
+        "brake bias, and driving line."
+        if not eff_has_ers
         else ""
     )
     fuel_guard_rule = (
@@ -199,7 +284,7 @@ async def consult_strategy_helper(
         else ""
     )
     prompt = (
-        f"You are an F1 25 race strategist assisting the race engineer. {style_rule}{pf_rule}{fuel_guard_rule}{models_rule}\n"
+        f"You are an F1 25 race strategist assisting the race engineer. {style_rule}{pf_rule}{f2_rule}{fuel_guard_rule}{models_rule}\n"
         f"Question: {question}"
     )
     if pit_wall_models:
@@ -209,6 +294,7 @@ async def consult_strategy_helper(
 
     try:
         text = await call_text_model(api_key, model, prompt, timeout=12.0)
+        text = sanitize_f2_recommendation(text, has_ers=eff_has_ers)
         return text[:1200]
     except Exception as exc:
         return compact_json({"error": f"Strategy helper ({model}) failed: {exc}"})
@@ -246,7 +332,7 @@ async def run_post_session_learning(
     force: bool = False,
     fallback_track: str = "",
     fallback_session_type: str = "",
-) -> None:
+) -> dict[str, Any]:
     """Zero-gaming-impact post-session debrief & memory update via cloud text model."""
     latest_file = find_latest_png_session_file(png_data_dir)
     last_learned = memory.get_last_learned_file()
@@ -263,7 +349,7 @@ async def run_post_session_learning(
     if new_session_file is None and not run_notes:
         if force:
             print(f"[Learn] No saved Pits n' Giggles session JSON found in {png_data_dir} and no session notes to process.")
-        return
+        return {"status": "skipped", "reason": "no new Pits n' Giggles session file or radio notes"}
 
     session_summary_data: dict[str, Any] = {}
     if new_session_file is not None:
@@ -297,15 +383,15 @@ async def run_post_session_learning(
 
     print(f"[Learn] Summarizing session with {model}...")
     try:
-        raw_reply = await call_text_model(api_key, model, prompt, timeout=20.0)
+        raw_reply = await call_text_model(api_key, model, prompt, timeout=14.0)
     except Exception as exc:
         print(f"[Learn] Learning call failed: {exc}")
-        return
+        return {"status": "error", "reason": f"model call failed ({exc})"}
 
     parsed = _extract_json_object(raw_reply)
     if not parsed:
         print(f"[Learn] Unexpected response format; raw output:\n{raw_reply[:400]}")
-        return
+        return {"status": "skipped", "reason": "unparseable model JSON response"}
 
     learned_track = canonicalize_track(str(parsed.get("track") or track_hint))
     learned_type = str(parsed.get("session_type") or sess_type_hint or "Session")
@@ -342,6 +428,26 @@ async def run_post_session_learning(
         )
 
     print(f"[Learn] Memory updated ({saved_count} takeaway(s) merged into {memory.path.name}).")
+    return {
+        "status": "saved",
+        "reason": f"merged {saved_count} takeaway(s) into {memory.path.name}",
+        "saved_count": saved_count,
+    }
+
+
+def _parse_persona_bullets(reply: str, max_bullets: int = 10) -> list[str]:
+    """Extract normalized '- ' markdown bullets from text model output (accepts -, *, •, or numbered)."""
+    bullets: list[str] = []
+    for raw in (reply or "").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("```") or s.startswith("#"):
+            continue
+        match = re.match(r"^(?:[-*•–—]|\d+[.)])\s+(.+)$", s)
+        if match:
+            body = match.group(1).strip()
+            if body:
+                bullets.append(f"- {body}")
+    return bullets[:max_bullets]
 
 
 async def evolve_persona_after_session(
@@ -351,26 +457,31 @@ async def evolve_persona_after_session(
     session_log_path: Path | None,
     engineer_name: str = "Elena",
     driver_name: str | None = None,
-) -> None:
-    """Post-session reflection: update the evolving relationship block in persona.md from the radio log."""
-    if session_log_path is None or not session_log_path.exists() or not persona_path.exists():
-        return
+) -> dict[str, Any]:
+    """Post-session reflection: propose an updated evolving relationship block in persona.proposed.md."""
+    if session_log_path is None or not session_log_path.exists():
+        return {"status": "skipped", "reason": "session log file missing"}
+    if not persona_path.exists():
+        return {"status": "skipped", "reason": f"{persona_path.name} missing"}
     try:
         log_lines = session_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:
-        return
+    except Exception as exc:
+        return {"status": "error", "reason": f"could not read session log ({exc})"}
 
     radio_lines = [
         line for line in log_lines if "[You]" in line or f"[{engineer_name}]" in line
     ]
     if len(radio_lines) < 4:
-        return
+        return {
+            "status": "skipped",
+            "reason": f"only {len(radio_lines)} radio exchange line(s) (minimum 4)",
+        }
 
     persona_text = persona_path.read_text(encoding="utf-8")
     start_idx = persona_text.find(_PERSONA_START_MARKER)
     end_idx = persona_text.find(_PERSONA_END_MARKER)
     if start_idx == -1 or end_idx == -1 or end_idx <= start_idx:
-        return
+        return {"status": "skipped", "reason": "evolving relationship markers missing in persona.md"}
 
     current_block = persona_text[start_idx + len(_PERSONA_START_MARKER) : end_idx].strip()
     driver = (driver_name or os.getenv("DRIVER_NAME", "Driver")).strip() or "Driver"
@@ -390,18 +501,14 @@ async def evolve_persona_after_session(
     )
 
     try:
-        reply = await call_text_model(api_key, model, prompt, timeout=18.0)
+        reply = await call_text_model(api_key, model, prompt, timeout=14.0)
     except Exception as exc:
         print(f"[Persona] Post-session chemistry update skipped ({exc}).")
-        return
+        return {"status": "error", "reason": f"model call failed ({exc})"}
 
-    bullets = [
-        line.strip()
-        for line in reply.splitlines()
-        if line.strip().startswith("- ")
-    ][:10]
+    bullets = _parse_persona_bullets(reply, max_bullets=10)
     if not bullets:
-        return
+        return {"status": "skipped", "reason": "model reply contained no parseable bullet lines"}
 
     new_block = "\n".join(bullets)
     updated_text = (
@@ -411,7 +518,14 @@ async def evolve_persona_after_session(
         + "\n"
         + persona_text[end_idx:]
     )
-    tmp_path = persona_path.with_suffix(".md.tmp")
+    proposal = persona_path.with_name("persona.proposed.md")
+    tmp_path = proposal.with_suffix(".md.tmp")
     tmp_path.write_text(updated_text, encoding="utf-8")
-    os.replace(tmp_path, persona_path)
-    print(f"[Persona] Updated {persona_path.name} with {len(bullets)} driver-chemistry note(s).")
+    os.replace(tmp_path, proposal)
+    print("[Persona] Review persona.proposed.md, then copy it over persona.md.")
+    return {
+        "status": "saved",
+        "reason": f"wrote {len(bullets)} bullet(s) to {proposal.name}",
+        "path": str(proposal),
+        "bullets": len(bullets),
+    }

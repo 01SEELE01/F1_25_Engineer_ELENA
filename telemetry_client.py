@@ -34,6 +34,14 @@ from micro_sectors import (
     format_lap_time_ms,
 )
 from race_models import PitWallModelEngine
+from state import (
+    AlertSnapshot,
+    Damage,
+    RaceState,
+    SafetyCar,
+    Session,
+    merge_race_states,
+)
 from wheel_input import read_physical_wheel_axes
 
 # ---------------------------------------------------------------------------
@@ -41,6 +49,10 @@ from wheel_input import read_physical_wheel_axes
 # ---------------------------------------------------------------------------
 
 MAX_TOOL_OUTPUT_CHARS = 2400
+PRE_TELEMETRY_HONESTY_NOTE = (
+    "Live telemetry not connected yet; trust the driver's stated car category (F1/F2) "
+    "and do not contradict them."
+)
 
 
 def _shrink_value(val: Any, depth: int = 0) -> Any:
@@ -79,43 +91,8 @@ def compact_json(data: Any, max_chars: int = MAX_TOOL_OUTPUT_CHARS) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Normalized snapshot for proactive race alerts
+# Normalized snapshot for proactive race alerts (re-exported from `state.py`)
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class AlertSnapshot:
-    """Minimal telemetry snapshot evaluated by the proactive alert watcher."""
-
-    active: bool = False
-    paused: bool = False
-    track: str = ""
-    session_type: str = ""
-    safety_car: str = "NONE"  # NONE | FULL_SC | VSC | FORMATION
-    red_flag: bool = False
-    weather: str = "Clear"
-    incoming_rain_pct: int = 0
-    incoming_rain_min: int | None = None
-    fl_wing_damage: int = 0
-    fr_wing_damage: int = 0
-    floor_damage: int = 0
-    tyre_wear: dict[str, float] = field(default_factory=dict)  # RL, RR, FL, FR (%)
-    fuel_margin_laps: float | None = None
-    brake: float = 0.0
-    steer: float = 0.0
-    on_track: bool = False
-    driver_status: int = 0
-    speed_kph: float = 0.0
-    peak_tyre_temp_c: int = 0
-    peak_brake_temp_c: int = 0
-    timestamp: float = 0.0
-
-    @property
-    def max_tyre_wear(self) -> tuple[str, float]:
-        if not self.tyre_wear:
-            return ("", 0.0)
-        corner = max(self.tyre_wear, key=lambda k: self.tyre_wear[k])
-        return corner, self.tyre_wear[corner]
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +195,7 @@ class PitsNGigglesMCPClient:
         init_params = {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": {"name": "f125-race-engineer", "version": "0.2.4-beta"},
+            "clientInfo": {"name": "f125-race-engineer", "version": "0.2.5-beta"},
         }
 
         for candidate in self._candidate_urls():
@@ -300,8 +277,8 @@ class PitsNGigglesMCPClient:
         except Exception as exc:
             return compact_json({"error": f"MCP tool '{name}' failed: {exc}"})
 
-    async def poll_alert_snapshot(self) -> AlertSnapshot | None:
-        """Poll discovered read-only MCP tools and normalize key alert metrics."""
+    async def poll_race_state(self) -> RaceState | None:
+        """Poll discovered read-only MCP tools and return a typed `RaceState`."""
         if not self.connected or not self._poll_tool_names:
             return None
 
@@ -318,7 +295,12 @@ class PitsNGigglesMCPClient:
         if not merged:
             return None
 
-        return _extract_snapshot_from_dict(merged)
+        return parse_mcp_payload(merged)
+
+    async def poll_alert_snapshot(self) -> AlertSnapshot | None:
+        """Poll discovered read-only MCP tools and normalize key alert metrics."""
+        rs = await self.poll_race_state()
+        return rs.to_alert_snapshot() if rs is not None else None
 
 
 def _iter_kv(obj: Any):
@@ -383,93 +365,212 @@ def _resolve_session_type_value(val: Any) -> str:
     return ""
 
 
-def _extract_snapshot_from_dict(data: dict[str, Any]) -> AlertSnapshot:
-    snap = AlertSnapshot(active=True, timestamp=time.monotonic())
+_EXACT_PAUSED_KEYS = frozenset({"game_paused", "paused", "is_paused"})
+_EXACT_TRACK_KEYS = frozenset({"track", "track_name", "circuit", "circuit_name", "track_id"})
+_EXACT_SESSION_KEYS = frozenset({"session_type", "sessiontype", "session_name"})
+_EXACT_FORMULA_KEYS = frozenset({"formula", "car_formula", "formula_name"})
+_EXACT_SC_KEYS = frozenset({"safety_car", "safety_car_status", "safetycar", "safetycar_status"})
+_EXACT_RED_FLAG_KEYS = frozenset({"red_flag", "red_flag_active", "is_red_flag", "redflag"})
+_EXACT_WEATHER_KEYS = frozenset({"weather", "current_weather", "track_weather"})
+_EXACT_RAIN_PCT_KEYS = frozenset({"incoming_rain_pct", "rain_pct", "rain_percent", "rain_chance", "rain_probability"})
+_EXACT_RAIN_MIN_KEYS = frozenset({"incoming_rain_min", "rain_eta_min"})
+_EXACT_WING_FL_KEYS = frozenset({"front_left_wing_damage", "fl_wing_damage", "frontleftwingdamage", "fl_wing_pct"})
+_EXACT_WING_FR_KEYS = frozenset({"front_right_wing_damage", "fr_wing_damage", "frontrightwingdamage", "fr_wing_pct"})
+_EXACT_FLOOR_KEYS = frozenset({"floor_damage", "floordamage", "floor_pct"})
+_EXACT_TYRE_WEAR_KEYS = frozenset({"tyre_wear", "tyres_wear", "tire_wear", "wear_pct"})
+_EXACT_FUEL_MARGIN_KEYS = frozenset(
+    {"fuel_remaining_laps", "fuel_margin", "fuel_margin_laps", "fuel_delta", "fuel_surplus_laps", "margin_laps"}
+)
+_EXACT_BRAKE_KEYS = frozenset({"brake", "brake_input", "brake_pct"})
+_EXACT_STEER_KEYS = frozenset({"steer", "steering", "steer_input"})
+_EXACT_SPEED_KEYS = frozenset({"speed", "speed_kph", "speed_kmph"})
 
-    for k, v in _iter_kv(data):
-        if k in ("game_paused", "paused", "is_paused") and isinstance(v, bool):
-            snap.paused = v
-        elif k in ("track", "track_name", "track-name", "circuit", "circuit_name", "track_id", "track-id"):
-            if not snap.track:
+
+def _is_ignored_count_or_history_key(norm_key: str) -> bool:
+    """Explicitly reject count/history fields so `num_red_flag_periods` never triggers flags."""
+    return (
+        norm_key.startswith("num_")
+        or norm_key.endswith("_periods")
+        or norm_key.endswith("_count")
+        or norm_key.endswith("_history")
+    )
+
+
+def _parse_bool_flag(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        s = val.strip().upper()
+        if s in ("TRUE", "ACTIVE", "RED"):
+            return True
+        if s in ("FALSE", "NONE", "INACTIVE", "0"):
+            return False
+    return None
+
+
+def parse_mcp_payload(data: dict[str, Any]) -> RaceState:
+    """Parse an MCP or normalized snapshot dict into a typed `RaceState` using exact keys only.
+
+    - Never uses substring matching (count/history keys like `num_safety_car_periods`
+      and `num_red_flag_periods` are ignored).
+    - Recognizes both Pits n' Giggles keys (`front_left_wing_damage`, `tyre_wear`) and
+      normalized snapshot keys (`fl_wing_pct`, `wear_pct`).
+    - Unreported fields remain `None` (distinct from explicit `0`).
+    """
+    paused: bool | None = None
+    session_ended: bool | None = None
+    track = ""
+    session_name = ""
+    formula = ""
+    has_ers: bool | None = None
+    safety_car: SafetyCar | None = None
+    red_flag: bool | None = None
+    weather: str | None = None
+    incoming_rain_pct: int | None = None
+    incoming_rain_min: int | None = None
+    wing_fl: int | None = None
+    wing_fr: int | None = None
+    floor: int | None = None
+    tyre_wear: dict[str, float] | None = None
+    fuel_margin_laps: float | None = None
+    brake: float | None = None
+    steer: float | None = None
+    speed_kph: float | None = None
+    driver_status: int | None = None
+    on_track: bool | None = None
+
+    for raw_k, v in _iter_kv(data):
+        nk = raw_k.strip().replace("-", "_")
+        if not nk or _is_ignored_count_or_history_key(nk):
+            continue
+
+        if nk in _EXACT_PAUSED_KEYS and isinstance(v, bool):
+            paused = v
+        elif nk == "session_ended" and isinstance(v, bool):
+            session_ended = v
+        elif nk in _EXACT_TRACK_KEYS:
+            if not track:
                 resolved = _resolve_track_value(v)
                 if resolved:
-                    snap.track = resolved
-        elif k in ("session_type", "sessiontype", "session-type"):
+                    track = resolved
+        elif nk in _EXACT_SESSION_KEYS:
             resolved_sess = _resolve_session_type_value(v)
             if resolved_sess:
-                snap.session_type = resolved_sess
-        elif k in ("speed", "speed_kph", "speed_kmph", "speed-kmph"):
+                session_name = resolved_sess
+        elif nk in _EXACT_FORMULA_KEYS and isinstance(v, str) and v.strip():
+            formula = v.strip()
+        elif nk == "has_ers" and isinstance(v, bool):
+            has_ers = v
+        elif nk in _EXACT_SPEED_KEYS:
             num = _to_float(v)
-            if num is not None and num > snap.speed_kph:
-                snap.speed_kph = num
+            if num is not None and (speed_kph is None or num > speed_kph):
+                speed_kph = num
                 if num >= 10.0:
-                    snap.on_track = True
-        elif k in ("driver_status", "driver-status"):
+                    on_track = True
+        elif nk == "driver_status":
             if isinstance(v, int) and not isinstance(v, bool):
-                snap.driver_status = v
+                driver_status = v
                 if v in (1, 2, 3, 4):
-                    snap.on_track = True
+                    on_track = True
             elif isinstance(v, str):
                 low_ds = v.strip().lower()
                 if any(tok in low_ds for tok in ("flying", "out lap", "on track", "in lap")):
-                    snap.on_track = True
-        elif "safety_car" in k or "safetycar" in k:
-            sv = str(v).upper()
-            if "VIRTUAL" in sv or "VSC" in sv or sv == "2":
-                snap.safety_car = "VSC"
-            elif "FULL" in sv or sv == "1":
-                snap.safety_car = "FULL_SC"
-            elif "FORMATION" in sv or sv == "3":
-                snap.safety_car = "FORMATION"
-            elif sv in ("NONE", "0", "NO SAFETY CAR", "FALSE"):
-                snap.safety_car = "NONE"
-        elif "red_flag" in k or "redflag" in k:
-            if isinstance(v, bool):
-                snap.red_flag = snap.red_flag or v
-            elif str(v).upper() in ("1", "TRUE", "ACTIVE", "RED"):
-                snap.red_flag = True
-        elif k in ("weather", "current_weather", "track_weather") and isinstance(v, str):
-            snap.weather = v
-        elif "rain" in k and ("pct" in k or "percent" in k or "chance" in k or "prob" in k):
+                    on_track = True
+        elif nk in _EXACT_SC_KEYS:
+            parsed_sc = SafetyCar.from_value(v)
+            if parsed_sc is not None:
+                safety_car = parsed_sc
+        elif nk in _EXACT_RED_FLAG_KEYS:
+            parsed_rf = _parse_bool_flag(v)
+            if parsed_rf is not None:
+                red_flag = parsed_rf if red_flag is None else (red_flag or parsed_rf)
+        elif nk in _EXACT_WEATHER_KEYS:
+            if isinstance(v, str) and v.strip():
+                weather = v.strip()
+            elif isinstance(v, dict) and isinstance(v.get("current"), str) and v["current"].strip():
+                weather = v["current"].strip()
+        elif nk in _EXACT_RAIN_PCT_KEYS:
             num = _to_float(v)
-            if num is not None and int(num) > snap.incoming_rain_pct:
-                snap.incoming_rain_pct = int(num)
-        elif k in ("front_left_wing_damage", "fl_wing_damage", "frontleftwingdamage"):
+            if num is not None and (incoming_rain_pct is None or int(num) > incoming_rain_pct):
+                incoming_rain_pct = int(num)
+        elif nk in _EXACT_RAIN_MIN_KEYS:
             num = _to_float(v)
             if num is not None:
-                snap.fl_wing_damage = int(num)
-        elif k in ("front_right_wing_damage", "fr_wing_damage", "frontrightwingdamage"):
+                incoming_rain_min = int(num)
+        elif nk in _EXACT_WING_FL_KEYS:
             num = _to_float(v)
             if num is not None:
-                snap.fr_wing_damage = int(num)
-        elif k in ("floor_damage", "floordamage"):
+                wing_fl = int(num)
+        elif nk in _EXACT_WING_FR_KEYS:
             num = _to_float(v)
             if num is not None:
-                snap.floor_damage = int(num)
-        elif k in ("tyre_wear", "tyres_wear", "tire_wear") and isinstance(v, dict):
-            for corner_key, wear_val in v.items():
-                num = _to_float(wear_val)
-                if num is not None:
-                    snap.tyre_wear[str(corner_key).upper()] = num
-        elif k in ("tyre_wear", "tyres_wear", "tire_wear") and isinstance(v, list) and len(v) == 4:
-            for corner, wear_val in zip(("RL", "RR", "FL", "FR"), v):
-                num = _to_float(wear_val)
-                if num is not None:
-                    snap.tyre_wear[corner] = num
-        elif k in ("fuel_remaining_laps", "fuel_margin", "fuel_delta", "fuel_surplus_laps"):
+                wing_fr = int(num)
+        elif nk in _EXACT_FLOOR_KEYS:
             num = _to_float(v)
             if num is not None:
-                snap.fuel_margin_laps = num
-        elif k in ("brake", "brake_input", "brake_pct"):
+                floor = int(num)
+        elif nk in _EXACT_TYRE_WEAR_KEYS:
+            if isinstance(v, dict):
+                parsed_wear: dict[str, float] = {}
+                for corner_key, wear_val in v.items():
+                    num = _to_float(wear_val)
+                    if num is not None:
+                        parsed_wear[str(corner_key).upper()] = num
+                if parsed_wear:
+                    tyre_wear = parsed_wear
+            elif isinstance(v, list) and len(v) == 4:
+                parsed_wear = {}
+                for corner, wear_val in zip(("RL", "RR", "FL", "FR"), v):
+                    num = _to_float(wear_val)
+                    if num is not None:
+                        parsed_wear[corner] = num
+                if parsed_wear:
+                    tyre_wear = parsed_wear
+        elif nk in _EXACT_FUEL_MARGIN_KEYS:
             num = _to_float(v)
             if num is not None:
-                snap.brake = num / 100.0 if num > 1.5 else num
-        elif k in ("steer", "steering", "steer_input"):
+                fuel_margin_laps = num
+        elif nk in _EXACT_BRAKE_KEYS:
             num = _to_float(v)
             if num is not None:
-                snap.steer = num / 100.0 if abs(num) > 1.5 else num
+                brake = num / 100.0 if num > 1.5 else num
+        elif nk in _EXACT_STEER_KEYS:
+            num = _to_float(v)
+            if num is not None:
+                steer = num / 100.0 if abs(num) > 1.5 else num
 
-    return snap
+    return RaceState(
+        session=Session.from_name(session_name),
+        session_name=session_name,
+        formula=formula or "Unknown",
+        has_ers=has_ers,
+        track=track,
+        session_ended=session_ended,
+        active=True,
+        paused=paused,
+        safety_car=safety_car,
+        red_flag=red_flag,
+        weather=weather,
+        incoming_rain_pct=incoming_rain_pct,
+        incoming_rain_min=incoming_rain_min,
+        damage=Damage(wing_fl=wing_fl, wing_fr=wing_fr, floor=floor),
+        tyre_wear=tyre_wear,
+        fuel_margin_laps=fuel_margin_laps,
+        brake=brake,
+        steer=steer,
+        on_track=on_track,
+        driver_status=driver_status,
+        speed_kph=speed_kph,
+        timestamp=time.monotonic(),
+    )
+
+
+state_from_dict = parse_mcp_payload
+
+
+def _extract_snapshot_from_dict(data: dict[str, Any]) -> AlertSnapshot:
+    """Backward-compatible wrapper projecting exact `parse_mcp_payload` to `AlertSnapshot`."""
+    return parse_mcp_payload(data).to_alert_snapshot()
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +602,16 @@ _WEATHER_MAP = {
     3: "Light Rain",
     4: "Heavy Rain",
     5: "Storm",
+}
+_FORMULA_MAP = {
+    0: "F1 Modern",
+    1: "F1 Classic",
+    2: "F2",
+    3: "F1 Generic",
+    4: "Beta",
+    6: "Esports",
+    8: "F2",
+    9: "F2",
 }
 _SC_MAP = {0: "NONE", 1: "FULL_SC", 2: "VSC", 3: "FORMATION"}
 _SESSION_MAP = {
@@ -578,11 +689,35 @@ _TRACK_ID_MAP = {
 }
 
 
-def _infer_array_stride(payload_len: int, header_len: int, trailer_len: int, min_stride: int) -> tuple[int, int]:
-    """Infer (num_cars, stride) supporting both 22-car and 24-car F1 25/26 packets."""
+def _infer_array_stride(
+    payload_len: int,
+    header_len: int,
+    trailer_len: int,
+    min_stride: int,
+    expected_stride: int | tuple[int, ...] | None = None,
+) -> tuple[int, int]:
+    """Infer (num_cars, stride) supporting both 22-car and 24-car F1 25/26 packets.
+
+    Prefers an exact stride match across (22, 24) before falling back to any divisor
+    >= min_stride so 24-slot car-status packets (24 * 55 = 1320 B) are never
+    misclassified as 22 slots of stride 60.
+    """
     body = payload_len - header_len - trailer_len
     if body <= 0:
         return (0, 0)
+
+    if expected_stride is None:
+        exact_strides: tuple[int, ...] = (min_stride,)
+    elif isinstance(expected_stride, int):
+        exact_strides = (expected_stride,)
+    else:
+        exact_strides = tuple(expected_stride)
+
+    for target_stride in exact_strides:
+        for num_cars in (22, 24):
+            if body == num_cars * target_stride:
+                return (num_cars, target_stride)
+
     for num_cars in (22, 24):
         if body % num_cars == 0:
             stride = body // num_cars
@@ -689,6 +824,9 @@ class F125UDPListener:
         self._last_controls_ring_ts: float = 0.0
         self._red_flag_active: bool = False
         self._paused: bool = False
+        self._session_ended: bool = False
+        self._race_event_seq: int = 0
+        self._last_lifecycle_event: str | None = None
         self._last_err_log_ts: float = 0.0
 
     def _log_parse_error(self, context: str, exc: BaseException) -> None:
@@ -756,6 +894,7 @@ class F125UDPListener:
             self._player_pit_this_lap = False
             self._player_was_out_lap = False
             self._player_flashback_this_lap = False
+            self._session_ended = False
             self._latest_wheel_slip = None
             self._slip_events_ring.clear()
             self._completed_laps.clear()
@@ -867,6 +1006,9 @@ class F125UDPListener:
 
         track_name = _TRACK_ID_MAP.get(track_id, "")
         sess_type_name = _SESSION_MAP.get(session_type, str(session_type))
+        formula_id = int(_formula)
+        formula_name = _FORMULA_MAP.get(formula_id, f"Unknown ({formula_id})")
+        is_f2 = formula_id in (2, 8, 9)
         self.micro_sectors.configure_session(
             track_name,
             float(track_len or 5000),
@@ -876,6 +1018,9 @@ class F125UDPListener:
 
         self.state["session"] = {
             "type": sess_type_name,
+            "formula": formula_name,
+            "has_ers": not is_f2,
+            "session_ended": self._session_ended,
             "total_laps": total_laps,
             "time_left_s": time_left,
             "track": track_name,
@@ -903,10 +1048,25 @@ class F125UDPListener:
         if code == "RDFL":
             self._red_flag_active = True
             self.state["session"]["red_flag"] = True
-        elif code in ("SSTA", "SEND"):
+        elif code in ("SSTA", "LGOT"):
+            self._session_ended = False
+            self._race_event_seq += 1
+            self._last_lifecycle_event = code
             self._red_flag_active = False
-            self.state["session"]["red_flag"] = False
             self._player_flashback_this_lap = False
+            self.state["session"]["red_flag"] = False
+            self.state["session"]["session_ended"] = False
+            self.state["session"]["last_lifecycle_event"] = code
+        elif code in ("CHQF", "SEND"):
+            self._session_ended = True
+            self._race_event_seq += 1
+            self._last_lifecycle_event = code
+            self.state["session"]["session_ended"] = True
+            self.state["session"]["last_lifecycle_event"] = code
+            if code == "SEND":
+                self._red_flag_active = False
+                self._player_flashback_this_lap = False
+                self.state["session"]["red_flag"] = False
         elif code == "FLBK":
             # Flashback rewind: taint active lap/zone so PB & corner deltas are never corrupted,
             # and clear stale SC/VSC/Red Flag (next 2 Hz Packet 1 Session re-asserts if still active)
@@ -970,7 +1130,9 @@ class F125UDPListener:
         if len(data) < 30 + _PARTICIPANT_PREFIX.size:
             return
         num_active = data[29]
-        num_cars, stride = _infer_array_stride(len(data), 30, 0, _PARTICIPANT_PREFIX.size)
+        num_cars, stride = _infer_array_stride(
+            len(data), 30, 0, _PARTICIPANT_PREFIX.size, expected_stride=(57, 56)
+        )
         if not num_cars:
             return
         limit = min(num_cars, num_active if num_active > 0 else num_cars)
@@ -989,7 +1151,9 @@ class F125UDPListener:
             car["race_num"] = race_num
 
     def _parse_lap(self, data: bytes, player_idx: int) -> None:
-        num_cars, stride = _infer_array_stride(len(data), 29, 2, _LAP_PREFIX.size)
+        num_cars, stride = _infer_array_stride(
+            len(data), 29, 2, _LAP_PREFIX.size, expected_stride=(57, 53)
+        )
         if not num_cars or player_idx >= num_cars:
             return
 
@@ -1143,7 +1307,9 @@ class F125UDPListener:
         }
 
     def _parse_setup(self, data: bytes, player_idx: int) -> None:
-        num_cars, stride = _infer_array_stride(len(data), 29, 4, _SETUP_STRUCT_49.size)
+        num_cars, stride = _infer_array_stride(
+            len(data), 29, 4, _SETUP_STRUCT_49.size, expected_stride=(50, 49)
+        )
         if not num_cars or player_idx >= num_cars:
             return
         offset = 29 + player_idx * stride
@@ -1240,7 +1406,9 @@ class F125UDPListener:
         self.state["setup"] = setup
 
     def _parse_telemetry(self, data: bytes, player_idx: int, now: float) -> None:
-        num_cars, stride = _infer_array_stride(len(data), 29, 3, _TELEMETRY_PREFIX.size)
+        num_cars, stride = _infer_array_stride(
+            len(data), 29, 3, _TELEMETRY_PREFIX.size, expected_stride=60
+        )
         if not num_cars or player_idx >= num_cars:
             return
         vals = _TELEMETRY_PREFIX.unpack_from(data, 29 + player_idx * stride)
@@ -1433,7 +1601,9 @@ class F125UDPListener:
         return out
 
     def _parse_status(self, data: bytes, player_idx: int) -> None:
-        num_cars, stride = _infer_array_stride(len(data), 29, 0, _STATUS_STRUCT.size)
+        num_cars, stride = _infer_array_stride(
+            len(data), 29, 0, _STATUS_STRUCT.size, expected_stride=_STATUS_STRUCT.size
+        )
         if not num_cars or player_idx >= num_cars:
             return
 
@@ -1497,7 +1667,9 @@ class F125UDPListener:
         }
 
     def _parse_damage(self, data: bytes, player_idx: int) -> None:
-        num_cars, stride = _infer_array_stride(len(data), 29, 0, _DAMAGE_PREFIX_LEGACY.size)
+        num_cars, stride = _infer_array_stride(
+            len(data), 29, 0, _DAMAGE_PREFIX_LEGACY.size, expected_stride=(46, 42)
+        )
         if not num_cars or player_idx >= num_cars:
             return
         offset = 29 + player_idx * stride
@@ -1634,7 +1806,8 @@ class F125UDPListener:
             return compact_json({"status": "no_udp_telemetry_received", "listen": f"{self.host}:{self.port}"})
         return compact_json(self.state)
 
-    def get_alert_snapshot(self) -> AlertSnapshot | None:
+    def get_race_state(self) -> RaceState | None:
+        """Build a typed `RaceState` from live UDP state (`None` means unreported)."""
         if not self.is_receiving:
             return None
         sess = self.state.get("session", {})
@@ -1646,35 +1819,53 @@ class F125UDPListener:
         latest_ctrl = self._controls_ring[-1] if self._controls_ring else {}
         surf_map = tyres.get("surface_c") or {}
         brk_map = tyres.get("brakes_c") or {}
-        peak_tyre_c = max((int(v) for v in surf_map.values() if isinstance(v, (int, float))), default=0)
-        peak_brk_c = max((int(v) for v in brk_map.values() if isinstance(v, (int, float))), default=0)
+        peak_tyre_c = max((int(v) for v in surf_map.values() if isinstance(v, (int, float))), default=0) if surf_map else None
+        peak_brk_c = max((int(v) for v in brk_map.values() if isinstance(v, (int, float))), default=0) if brk_map else None
         on_track = (self._player_driver_status in (1, 2, 3, 4)) and (
             self._player_pit_status == 0 or self._latest_speed_kph >= 10.0
         )
-        return AlertSnapshot(
+        sess_name = str(sess.get("type", ""))
+        sc_enum = SafetyCar.from_value(sess.get("safety_car", "NONE")) or SafetyCar.NONE
+        wear_raw = tyres.get("wear_pct")
+        dmg_obj = Damage(
+            wing_fl=int(damage["fl_wing_pct"]) if "fl_wing_pct" in damage and damage["fl_wing_pct"] is not None else None,
+            wing_fr=int(damage["fr_wing_pct"]) if "fr_wing_pct" in damage and damage["fr_wing_pct"] is not None else None,
+            floor=int(damage["floor_pct"]) if "floor_pct" in damage and damage["floor_pct"] is not None else None,
+        )
+        return RaceState(
+            session=Session.from_name(sess_name),
+            session_name=sess_name,
+            formula=str(sess.get("formula") or "Unknown"),
+            has_ers=sess.get("has_ers") if isinstance(sess.get("has_ers"), bool) else None,
+            track=str(sess.get("track", "")),
+            session_ended=bool(sess.get("session_ended", self._session_ended)),
             active=True,
             paused=self._paused,
-            track=str(sess.get("track", "")),
-            session_type=str(sess.get("type", "")),
-            safety_car=str(sess.get("safety_car", "NONE")),
+            safety_car=sc_enum,
             red_flag=bool(sess.get("red_flag", False)),
-            weather=str(weather.get("current", "Clear")),
-            incoming_rain_pct=int(weather.get("incoming_rain_pct", 0) or 0),
+            weather=str(weather["current"]) if "current" in weather and weather["current"] else None,
+            incoming_rain_pct=(
+                int(weather["incoming_rain_pct"])
+                if "incoming_rain_pct" in weather and weather["incoming_rain_pct"] is not None
+                else None
+            ),
             incoming_rain_min=weather.get("incoming_rain_min"),
-            fl_wing_damage=int(damage.get("fl_wing_pct", 0) or 0),
-            fr_wing_damage=int(damage.get("fr_wing_pct", 0) or 0),
-            floor_damage=int(damage.get("floor_pct", 0) or 0),
-            tyre_wear=dict(tyres.get("wear_pct") or {}),
+            damage=dmg_obj,
+            tyre_wear=dict(wear_raw) if isinstance(wear_raw, dict) and wear_raw else None,
             fuel_margin_laps=fuel.get("margin_laps"),
+            peak_tyre_temp_c=peak_tyre_c,
+            peak_brake_temp_c=peak_brk_c,
             brake=float(latest_ctrl.get("brake", self._latest_brake)),
             steer=float(latest_ctrl.get("steer", self._latest_steer)),
             on_track=on_track,
             driver_status=self._player_driver_status,
             speed_kph=self._latest_speed_kph,
-            peak_tyre_temp_c=peak_tyre_c,
-            peak_brake_temp_c=peak_brk_c,
             timestamp=self.last_rx_time,
         )
+
+    def get_alert_snapshot(self) -> AlertSnapshot | None:
+        rs = self.get_race_state()
+        return rs.to_alert_snapshot() if rs is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -1723,6 +1914,18 @@ class TelemetryBridge:
         self._player_index: int | None = None
         self._cache_task: asyncio.Task[Any] | None = None
         self._mcp_tool_names: set[str] = set()
+
+    def is_telemetry_connected(self) -> bool:
+        """True when MCP or UDP is actively delivering live F1 25 telemetry."""
+        return bool(self.mcp.connected or (self.udp is not None and self.udp.is_receiving))
+
+    def _current_formula(self) -> str:
+        if self.udp is not None and self.udp.is_receiving:
+            f = str(self.udp.state.get("session", {}).get("formula") or "").strip()
+            if f:
+                return f
+        cached_f = str(self._cached_snapshot.get("formula") or "").strip()
+        return cached_f or "Unknown"
 
     def telemetry_source_label(self) -> str:
         """Return honest live status pill label: 'MCP+UDP', 'UDP', 'MCP (No UDP)', or 'Waiting'."""
@@ -1950,10 +2153,24 @@ class TelemetryBridge:
         eff_fuel = udp_fuel or (mcp_data.get("get_player_fuel_info") if isinstance(mcp_data.get("get_player_fuel_info"), dict) else {})
         eff_damage = udp_dmg or (mcp_data.get("get_car_damage") if isinstance(mcp_data.get("get_car_damage"), dict) else {})
         eff_weather = udp_weather or ({"current": snap_alert.weather} if snap_alert.weather else {})
+        telemetry_connected = bool(source_parts)
+        raw_formula = str(udp_sess.get("formula") or "").strip()
+        mcp_rs = parse_mcp_payload(mcp_data) if mcp_data else None
+        if not raw_formula and mcp_rs is not None and mcp_rs.formula.lower() != "unknown":
+            raw_formula = mcp_rs.formula
+        sess_formula = raw_formula or "Unknown"
+        if isinstance(udp_sess.get("has_ers"), bool):
+            sess_has_ers: bool | None = udp_sess["has_ers"]
+        elif mcp_rs is not None and isinstance(mcp_rs.has_ers, bool):
+            sess_has_ers = mcp_rs.has_ers
+        else:
+            sess_has_ers = None
         model_eval = self.race_models.evaluate(
             track=track,
             session_type="Time Trial" if is_tt else session_type,
             session_uid=udp_uid,
+            formula=sess_formula,
+            has_ers=sess_has_ers,
             lap=raw_curr_lap,
             total_laps=snap_total_laps,
             laps_remaining=snap_laps_remaining,
@@ -1971,13 +2188,26 @@ class TelemetryBridge:
             last_lap_analysis=(self.udp.micro_sectors.last_lap_analysis if self.udp is not None else {}),
             current_lap_last_zone=(self.udp.micro_sectors.get_current_lap_last_zone() if self.udp is not None else None),
         )
+        models_payload: dict[str, Any] = {
+            "scope": "models",
+            "telemetry_connected": telemetry_connected,
+            **model_eval,
+        }
+        if not telemetry_connected:
+            models_payload["formula"] = "Unknown"
+            models_payload["has_ers"] = None
+            models_payload["note"] = PRE_TELEMETRY_HONESTY_NOTE
         self._cached_models = model_eval
-        self._cached_models_json = compact_json({"scope": "models", **model_eval}, max_chars=4000)
+        self._cached_models_json = compact_json(models_payload, max_chars=4000)
 
         snapshot: dict[str, Any] = {
             "source": "+".join(source_parts) if source_parts else "waiting",
+            "telemetry_connected": telemetry_connected,
             "track": track or "Unknown",
             "session_type": "Time Trial" if is_tt else (session_type or "Unknown"),
+            "formula": sess_formula,
+            "has_ers": sess_has_ers,
+            "session_ended": bool(udp_sess.get("session_ended", False)),
             "lap": udp_lap.get("lap"),
             "total_laps": snap_total_laps,
             "laps_remaining": snap_laps_remaining,
@@ -1988,7 +2218,7 @@ class TelemetryBridge:
             "gap_behind": None if (is_pq or is_tt) else udp_lap.get("gap_behind_s"),
             "tyres": udp_tyres or mcp_data.get("get_player_tyre_wear"),
             "fuel": udp_fuel or mcp_data.get("get_player_fuel_info"),
-            "ers_pct": udp_ers.get("battery_pct"),
+            "ers_pct": udp_ers.get("battery_pct") if sess_has_ers is not False else None,
             "damage": udp_dmg or mcp_data.get("get_car_damage"),
             "weather": udp_weather or ({"current": snap_alert.weather} if snap_alert.weather else None),
             "safety_car": udp_sess.get("safety_car") or snap_alert.safety_car,
@@ -1997,6 +2227,8 @@ class TelemetryBridge:
             "last_lap_summary": last_lap_summary,
             "pit_wall_brief": model_eval.get("brief"),
         }
+        if not telemetry_connected:
+            snapshot["note"] = PRE_TELEMETRY_HONESTY_NOTE
         if is_tt:
             snapshot["time_trial"] = True
 
@@ -2090,6 +2322,8 @@ class TelemetryBridge:
                 track=track,
                 session_type="Time Trial" if is_tt else session_type,
                 session_uid=self.udp._session_uid,
+                formula=str(udp_sess.get("formula") or "Unknown"),
+                has_ers=udp_sess.get("has_ers") if isinstance(udp_sess.get("has_ers"), bool) else None,
                 lap=raw_curr_lap,
                 total_laps=snap_total_laps,
                 laps_remaining=snap_laps_remaining,
@@ -2385,16 +2619,20 @@ class TelemetryBridge:
                     "setup": self.udp.state["setup"],
                 }
             )
-        return compact_json(
-            {
-                "status": "setup_unavailable",
-                "track": self.get_current_track() or "Unknown",
-                "hint": (
-                    "No CarSetupData received yet. In Pits n' Giggles check Privacy -> process_car_setup=true "
-                    "and ensure F1 25 is in a session."
-                ),
-            }
-        )
+        connected = self.is_telemetry_connected()
+        payload: dict[str, Any] = {
+            "status": "setup_unavailable",
+            "telemetry_connected": connected,
+            "track": self.get_current_track() or "Unknown",
+            "formula": self._current_formula(),
+            "hint": (
+                "No CarSetupData received yet. In Pits n' Giggles check Privacy -> process_car_setup=true "
+                "and ensure F1 25 is in a session."
+            ),
+        }
+        if not connected:
+            payload["note"] = PRE_TELEMETRY_HONESTY_NOTE
+        return compact_json(payload)
 
     async def save_recommended_setup(
         self,
@@ -2448,25 +2686,40 @@ class TelemetryBridge:
             }
         )
 
-    async def poll_alert_snapshot(self) -> AlertSnapshot | None:
-        """Fetch the cheapest available snapshot for proactive alerts (UDP or fresh cache preferred)."""
-        snap: AlertSnapshot | None = None
+    async def poll_race_state(self) -> RaceState | None:
+        """Fetch the cheapest available typed `RaceState` (UDP primary, cache/MCP fallback)."""
+        rs: RaceState | None = None
         if self.udp is not None and self.udp.is_receiving:
-            snap = self.udp.get_alert_snapshot()
+            rs = self.udp.get_race_state()
+            if (
+                rs is not None
+                and self._cached_snapshot
+                and self._cached_snapshot.get("source") != "waiting"
+                and (time.monotonic() - self._cache_updated_at) <= 4.0
+            ):
+                rs = merge_race_states(rs, parse_mcp_payload(self._cached_snapshot))
         elif self._cached_snapshot and (time.monotonic() - self._cache_updated_at) <= 4.0:
             if self._cached_snapshot.get("source") != "waiting":
-                snap = _extract_snapshot_from_dict(self._cached_snapshot)
+                rs = parse_mcp_payload(self._cached_snapshot)
         elif self.mcp.connected:
-            snap = await self.mcp.poll_alert_snapshot()
-        if snap is not None:
-            if snap.track:
-                self.current_track = snap.track
-                self._sync_track_pb(snap.track)
-            if snap.session_type:
-                self.current_session_type = snap.session_type
-            self._last_brake = snap.brake
-            self._last_steer = snap.steer
-        return snap
+            rs = await self.mcp.poll_race_state()
+
+        if rs is not None:
+            if rs.track:
+                self.current_track = rs.track
+                self._sync_track_pb(rs.track)
+            if rs.session_name:
+                self.current_session_type = rs.session_name
+            if rs.brake is not None:
+                self._last_brake = rs.brake
+            if rs.steer is not None:
+                self._last_steer = rs.steer
+        return rs
+
+    async def poll_alert_snapshot(self) -> AlertSnapshot | None:
+        """Fetch the cheapest available snapshot for proactive alerts (UDP or fresh cache preferred)."""
+        rs = await self.poll_race_state()
+        return rs.to_alert_snapshot() if rs is not None else None
 
 
 # ---------------------------------------------------------------------------

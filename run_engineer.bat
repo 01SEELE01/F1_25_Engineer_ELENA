@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title F1 25 Pit-Wall v0.2.4 (Early Beta) - Elena + Marco
+title F1 25 Pit-Wall v0.2.5 (Early Beta) - Elena + Marco
 cd /d "%~dp0"
 
 if exist ".venv\Scripts\python.exe" goto :check_deps
@@ -51,7 +51,7 @@ if errorlevel 1 (
 
 :launch_app
 echo.
-echo Starting F1 25 Pit-Wall Control Window v0.2.4 (Early Beta) - Elena and Marco...
+echo Starting F1 25 Pit-Wall Control Window v0.2.5 (Early Beta) - Elena and Marco...
 echo Flags: --headless, --test, --udp-test, --factory, --rollback, --learn, --debrief "..."
 echo.
 ".venv\Scripts\python.exe" main.py %*

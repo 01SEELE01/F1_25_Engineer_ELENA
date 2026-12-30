@@ -1,9 +1,9 @@
 @echo off
 setlocal
-title Build Elena_PitWall.exe v0.2.4 (Early Beta)
+title Build Elena_PitWall.exe v0.2.5 (Early Beta)
 cd /d "%~dp0"
 
-set "ZIP_NAME=F1_25_Engineer_ELENA_v0.2.4_Windows.zip"
+set "ZIP_NAME=F1_25_Engineer_ELENA_v0.2.5_Windows.zip"
 set "DIST_DIR=dist\Elena_PitWall"
 set "TMP_WORK=%TEMP%\elena_pyi_build"
 set "TMP_DIST=%TEMP%\elena_pyi_dist"
@@ -90,7 +90,7 @@ if exist "assets" (
 )
 
 REM Explicit safety check: ensure zero personal files or secrets exist inside the bundle
-for %%F in (".env" "driver_memory.json" "track_pbs.json" "factory_queue.json" "ui_state.json") do (
+for %%F in (".env" "persona.proposed.md" "driver_memory.json" "track_pbs.json" "factory_queue.json" "ui_state.json") do (
     if exist "%TMP_BUNDLE%\%%~F" (
         echo ERROR: Personal file %%~F found in %TMP_BUNDLE%! Aborting package.
         if not "%NO_PAUSE%"=="1" pause

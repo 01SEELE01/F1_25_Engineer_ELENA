@@ -1,4 +1,4 @@
-# F1 25 AI Race Engineer — Elena Moretti (`v0.2.4 Early Beta`)
+# F1 25 AI Race Engineer — Elena Moretti (`v0.2.5 Early Beta`)
 
 Real-time Formula 1 pit-wall race engineer for **EA Sports F1 25** with live two-way voice radio, 20-zone micro-sector corner coaching, and a composable 2-tier deterministic pit-wall strategy engine.
 
@@ -11,7 +11,7 @@ Real-time Formula 1 pit-wall race engineer for **EA Sports F1 25** with live two
 ## Quick Start
 
 ### Option A — Easy Windows `.exe` (Recommended for Testers)
-1. Download and unzip **`F1_25_Engineer_ELENA_v0.2.4_Windows.zip`** anywhere on your PC (e.g., `Desktop\Elena_PitWall\`).
+1. Download and unzip **`F1_25_Engineer_ELENA_v0.2.5_Windows.zip`** anywhere on your PC (e.g., `Desktop\Elena_PitWall\`).
 2. Double-click **`Elena_PitWall.exe`**.
    > **Note (Windows SmartScreen):** Because this Early Beta `.exe` is unsigned, Windows Defender SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway**.
 
@@ -46,4 +46,4 @@ Real-time Formula 1 pit-wall race engineer for **EA Sports F1 25** with live two
 - **Radio Indicator HUD:** A tiny, 0%-GPU click-through glowing dot on the right edge of your primary monitor lights up cyan/green when Elena speaks and red when you transmit — zero screen clutter.
 - **Ask Naturally on Radio:** *"Tyre wear?"*, *"What's the fastest lap?"*, *"Was that corner good?"*, *"Check pit window / undercut"*, or *"Check my setup"*.
 - **Optional Pits n' Giggles Mode:** Already using **Pits n' Giggles** on port `20777`? Switch Telemetry Mode in the Control Panel to **`Pits n' Giggles 20778`** and enable Pits n' Giggles MCP (`http://localhost:4770`) + UDP Forwarding to `127.0.0.1:20778` (or let Elena auto-fallback on conflict).
-- **Build Your Own `.exe` Zip:** Developers running from source can double-click `build_exe.bat` to produce a clean `F1_25_Engineer_ELENA_v0.2.4_Windows.zip` using an isolated `.build_venv`.
+- **Build Your Own `.exe` Zip:** Developers running from source can double-click `build_exe.bat` to produce a clean `F1_25_Engineer_ELENA_v0.2.5_Windows.zip` using an isolated `.build_venv`.
