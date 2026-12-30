@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+from state import Session
 from telemetry_client import AlertSnapshot
 
 _WET_WEATHERS = {"light rain", "heavy rain", "storm"}
@@ -21,17 +22,27 @@ class ProactiveAlertMonitor:
         self._last_fired: dict[str, float] = {}
         self._prev_sc: str = "NONE"
         self._prev_red_flag: bool = False
+        self._prev_yellow_sectors: tuple[int, ...] = ()
+        self._prev_blue_flag: bool = False
         self._prev_weather: str = ""
         self._prev_fl_wing: int = 0
         self._prev_fr_wing: int = 0
         self._prev_floor: int = 0
         self._wear65_armed: bool = True
         self._wear75_armed: bool = True
+        self._blister_baselines: dict[str, int] = {}
+        self._prev_drs_fault: bool = False
+        self._prev_ers_fault: bool = False
+        self._gearbox_50_announced: bool = False
+        self._engine_50_announced: bool = False
         self._saw_positive_fuel: bool = False
         self._prev_session_ended: bool = False
 
-    def _can_fire(self, key: str, now: float) -> bool:
-        return (now - self._last_fired.get(key, 0.0)) >= self.cooldown_sec
+    def _can_fire(self, key: str, now: float, cooldown: float | None = None) -> bool:
+        if key not in self._last_fired:
+            return True
+        cd = self.cooldown_sec if cooldown is None else cooldown
+        return (now - self._last_fired[key]) >= cd
 
     def _mark_fired(self, key: str, now: float) -> None:
         self._last_fired[key] = now
@@ -51,15 +62,23 @@ class ProactiveAlertMonitor:
             self._last_fired.clear()
             self._prev_sc = "NONE"
             self._prev_red_flag = False
+            self._prev_yellow_sectors = ()
+            self._prev_blue_flag = False
             self._prev_weather = ""
             self._prev_fl_wing = 0
             self._prev_fr_wing = 0
             self._prev_floor = 0
             self._wear65_armed = True
             self._wear75_armed = True
+            self._blister_baselines.clear()
+            self._prev_drs_fault = False
+            self._prev_ers_fault = False
+            self._gearbox_50_announced = False
+            self._engine_50_announced = False
             self._saw_positive_fuel = False
 
         now = time.monotonic()
+        sess = Session.from_name(snap.session_type)
         urgent: list[str] = []
         normal: list[str] = []
 
@@ -78,6 +97,26 @@ class ProactiveAlertMonitor:
                 urgent.append("[RACE ALERT] Virtual Safety Car deployed! Stay positive on the delta.")
                 self._mark_fired("vsc", now)
         self._prev_sc = snap.safety_car
+
+        # 1b. Yellow Flag sectors (Race & Qualifying only, 25s cooldown)
+        curr_yellow = tuple(sorted(set(snap.yellow_flag_sectors)))
+        new_yellow = [s for s in curr_yellow if s not in self._prev_yellow_sectors]
+        if new_yellow and sess in (Session.RACE, Session.QUALIFYING):
+            if self._can_fire("yellow_flag", now, cooldown=25.0):
+                if len(new_yellow) == 1:
+                    sec_lbl = f"Sector {new_yellow[0]}"
+                else:
+                    sec_lbl = "Sectors " + ", ".join(str(s) for s in new_yellow)
+                normal.append(f"[RACE ALERT] Yellow flag in {sec_lbl}. Caution, no overtaking.")
+                self._mark_fired("yellow_flag", now)
+        self._prev_yellow_sectors = curr_yellow
+
+        # 1c. Blue Flag transition False -> True (Race only, 30s cooldown)
+        if snap.blue_flag and not self._prev_blue_flag and sess is Session.RACE:
+            if self._can_fire("blue_flag", now, cooldown=30.0):
+                normal.append("[RACE ALERT] Blue flag! Faster car approaching behind, let them pass safely.")
+                self._mark_fired("blue_flag", now)
+        self._prev_blue_flag = bool(snap.blue_flag)
 
         # 2. Weather / Track wetness / Incoming rain
         curr_w = snap.weather.strip()
@@ -168,6 +207,72 @@ class ProactiveAlertMonitor:
             )
             self._wear65_armed = False
             self._mark_fired("tyre_65", now)
+
+        # 4b. Tyre blistering (Race only, 90s cooldown, >=25% or +15pp per-wheel escalation)
+        if snap.blisters_pct and sess is Session.RACE:
+            blister_triggers: list[tuple[str, int]] = []
+            for wheel, raw_pct in snap.blisters_pct.items():
+                if not isinstance(raw_pct, (int, float)):
+                    continue
+                val = int(raw_pct)
+                base = self._blister_baselines.get(wheel, 0)
+                if base > 0 and val < 10:
+                    self._blister_baselines[wheel] = 0
+                    base = 0
+                if (base == 0 and val >= 25) or (base > 0 and val >= base + 15):
+                    blister_triggers.append((wheel, val))
+            if blister_triggers and self._can_fire("blister", now, cooldown=90.0):
+                blister_triggers.sort(key=lambda item: (-item[1], item[0]))
+                parts = [f"{w} {v}%" for w, v in blister_triggers]
+                normal.append(
+                    f"[RACE ALERT] Tyre blistering detected: {', '.join(parts)}. Manage tyre temperatures."
+                )
+                for w, v in blister_triggers:
+                    self._blister_baselines[w] = v
+                self._mark_fired("blister", now)
+
+        # 4c. Mechanical faults (Race & Qualifying, 60s cooldown; F2 has_ers=False suppresses ERS fault)
+        if not snap.drs_fault:
+            self._prev_drs_fault = False
+        if not snap.ers_fault:
+            self._prev_ers_fault = False
+        if snap.gearbox_pct is not None and snap.gearbox_pct < 40:
+            self._gearbox_50_announced = False
+        if snap.engine_pct is not None and snap.engine_pct < 40:
+            self._engine_50_announced = False
+
+        if sess in (Session.RACE, Session.QUALIFYING):
+            mech_parts: list[str] = []
+            trig_drs = bool(snap.drs_fault and not self._prev_drs_fault)
+            trig_ers = bool(snap.ers_fault and not self._prev_ers_fault and snap.has_ers is not False)
+            trig_gbx = bool(
+                snap.gearbox_pct is not None and snap.gearbox_pct >= 50 and not self._gearbox_50_announced
+            )
+            trig_eng = bool(
+                snap.engine_pct is not None and snap.engine_pct >= 50 and not self._engine_50_announced
+            )
+            if trig_drs:
+                mech_parts.append("DRS fault")
+            if trig_ers:
+                mech_parts.append("ERS fault")
+            if trig_gbx:
+                mech_parts.append(f"gearbox damage {snap.gearbox_pct}%")
+            if trig_eng:
+                mech_parts.append(f"engine damage {snap.engine_pct}%")
+
+            if mech_parts and self._can_fire("mech_fault", now, cooldown=60.0):
+                normal.append(
+                    f"[RACE ALERT] Mechanical fault detected: {', '.join(mech_parts)}."
+                )
+                self._mark_fired("mech_fault", now)
+                if trig_drs:
+                    self._prev_drs_fault = True
+                if trig_ers:
+                    self._prev_ers_fault = True
+                if trig_gbx:
+                    self._gearbox_50_announced = True
+                if trig_eng:
+                    self._engine_50_announced = True
 
         # 5. Fuel margin dropping below +0.3 laps
         if snap.fuel_margin_laps is not None:

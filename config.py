@@ -13,8 +13,8 @@ from dotenv import load_dotenv
 from audio_engine import resolve_audio_device
 from wheel_input import PTTBinding
 
-APP_VERSION = "0.2.5-beta"
-APP_VERSION_LABEL = "v0.2.5 (Early Beta)"
+APP_VERSION = "0.3.0-beta"
+APP_VERSION_LABEL = "v0.3.0 (Early Beta)"
 PLACEHOLDER_KEYS = {"", "paste_your_key_here", "your_gemini_api_key_here"}
 _SECRET_KEYS = {"GEMINI_API_KEY"}
 

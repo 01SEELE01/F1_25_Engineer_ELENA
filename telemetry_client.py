@@ -195,7 +195,7 @@ class PitsNGigglesMCPClient:
         init_params = {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": {"name": "f125-race-engineer", "version": "0.2.5-beta"},
+            "clientInfo": {"name": "f125-race-engineer", "version": "0.3.0-beta"},
         }
 
         for candidate in self._candidate_urls():
@@ -423,14 +423,22 @@ def parse_mcp_payload(data: dict[str, Any]) -> RaceState:
     session_name = ""
     formula = ""
     has_ers: bool | None = None
+    speed_unit: str = "KPH"
     safety_car: SafetyCar | None = None
     red_flag: bool | None = None
+    yellow_flag_sectors: tuple[int, ...] = ()
+    blue_flag: bool = False
     weather: str | None = None
     incoming_rain_pct: int | None = None
     incoming_rain_min: int | None = None
     wing_fl: int | None = None
     wing_fr: int | None = None
     floor: int | None = None
+    drs_fault: bool = False
+    ers_fault: bool = False
+    gearbox_pct: int | None = None
+    engine_pct: int | None = None
+    blisters_pct: dict[str, int] | None = None
     tyre_wear: dict[str, float] | None = None
     fuel_margin_laps: float | None = None
     brake: float | None = None
@@ -461,6 +469,18 @@ def parse_mcp_payload(data: dict[str, Any]) -> RaceState:
             formula = v.strip()
         elif nk == "has_ers" and isinstance(v, bool):
             has_ers = v
+        elif nk == "speed_unit" and isinstance(v, str) and v.strip().upper() in ("MPH", "KPH"):
+            speed_unit = v.strip().upper()
+        elif nk == "yellow_flag_sectors" and isinstance(v, (list, tuple)):
+            sectors_parsed = tuple(
+                sorted({int(x) for x in v if isinstance(x, int) and not isinstance(x, bool) and x in (1, 2, 3)})
+            )
+            if sectors_parsed:
+                yellow_flag_sectors = sectors_parsed
+        elif nk == "blue_flag":
+            parsed_bf = _parse_bool_flag(v)
+            if parsed_bf is not None:
+                blue_flag = blue_flag or parsed_bf
         elif nk in _EXACT_SPEED_KEYS:
             num = _to_float(v)
             if num is not None and (speed_kph is None or num > speed_kph):
@@ -509,6 +529,31 @@ def parse_mcp_payload(data: dict[str, Any]) -> RaceState:
             num = _to_float(v)
             if num is not None:
                 floor = int(num)
+        elif nk == "drs_fault":
+            parsed_df = _parse_bool_flag(v)
+            if parsed_df is not None:
+                drs_fault = drs_fault or parsed_df
+        elif nk == "ers_fault":
+            parsed_ef = _parse_bool_flag(v)
+            if parsed_ef is not None:
+                ers_fault = ers_fault or parsed_ef
+        elif nk in ("gearbox_pct", "gearbox_damage"):
+            num = _to_float(v)
+            if num is not None:
+                gearbox_pct = int(num)
+        elif nk in ("engine_pct", "engine_damage"):
+            num = _to_float(v)
+            if num is not None:
+                engine_pct = int(num)
+        elif nk in ("blisters_pct", "tyre_blisters"):
+            if isinstance(v, dict):
+                parsed_blisters: dict[str, int] = {}
+                for corner_key, b_val in v.items():
+                    num = _to_float(b_val)
+                    if num is not None:
+                        parsed_blisters[str(corner_key).upper()] = int(num)
+                if parsed_blisters:
+                    blisters_pct = parsed_blisters
         elif nk in _EXACT_TYRE_WEAR_KEYS:
             if isinstance(v, dict):
                 parsed_wear: dict[str, float] = {}
@@ -545,16 +590,29 @@ def parse_mcp_payload(data: dict[str, Any]) -> RaceState:
         formula=formula or "Unknown",
         has_ers=has_ers,
         track=track,
+        speed_unit=speed_unit,
         session_ended=session_ended,
         active=True,
         paused=paused,
         safety_car=safety_car,
         red_flag=red_flag,
+        yellow_flag_sectors=yellow_flag_sectors,
+        blue_flag=blue_flag,
         weather=weather,
         incoming_rain_pct=incoming_rain_pct,
         incoming_rain_min=incoming_rain_min,
-        damage=Damage(wing_fl=wing_fl, wing_fr=wing_fr, floor=floor),
+        damage=Damage(
+            wing_fl=wing_fl,
+            wing_fr=wing_fr,
+            floor=floor,
+            drs_fault=drs_fault,
+            ers_fault=ers_fault,
+            gearbox_pct=gearbox_pct,
+            engine_pct=engine_pct,
+            blisters_pct=blisters_pct,
+        ),
         tyre_wear=tyre_wear,
+        blisters_pct=blisters_pct,
         fuel_margin_laps=fuel_margin_laps,
         brake=brake,
         steer=steer,
@@ -579,7 +637,11 @@ def _extract_snapshot_from_dict(data: dict[str, Any]) -> AlertSnapshot:
 
 _HEADER_STRUCT = struct.Struct("<HBBBBBQfIIBB")  # 29 bytes
 _SESSION_PREFIX = struct.Struct("<BbbBHBbBHHBBBBBB")  # 19 bytes (offset 29..48)
+_MARSHAL_ZONE_STRUCT = struct.Struct("<fb")  # 5 bytes (zoneStart float, zoneFlag int8)
 _WEATHER_SAMPLE = struct.Struct("<BBBbbbbB")  # 8 bytes
+_PENA_STRUCT = struct.Struct("<BBBBBBB")  # 7 bytes (offset 33..40)
+_FTLP_STRUCT = struct.Struct("<Bf")  # 5 bytes (offset 33..38)
+_SGSV_STRUCT = struct.Struct("<Bf")  # 5 bytes (offset 33..38, F1 25 stopTime)
 _LAP_PREFIX = struct.Struct("<IIHBHBHBHBfffBBBBBBBBBBBBBB")  # 46 bytes
 _PARTICIPANT_PREFIX = struct.Struct("<BBBBBBB32s")  # 39 bytes
 _SETUP_STRUCT_50 = struct.Struct("<BBBBffffBBBBBBBBBffffBf")  # 50 bytes (F1 24/25 w/ engineBraking)
@@ -610,8 +672,9 @@ _FORMULA_MAP = {
     3: "F1 Generic",
     4: "Beta",
     6: "Esports",
-    8: "F2",
-    9: "F2",
+    8: "F1 World",
+    9: "F1 Elimination",
+    13: "F1 26",
 }
 _SC_MAP = {0: "NONE", 1: "FULL_SC", 2: "VSC", 3: "FORMATION"}
 _SESSION_MAP = {
@@ -635,6 +698,22 @@ _SESSION_MAP = {
     17: "Race 3",
     18: "Time Trial",
 }
+_ACTUAL_TYRE_MAP = {
+    16: "C5",
+    17: "C4",
+    18: "C3",
+    19: "C2",
+    20: "C1",
+    21: "C0",
+    22: "C6",
+    7: "Inter",
+    8: "Wet",
+    11: "F2 SuperSoft",
+    12: "F2 Soft",
+    13: "F2 Medium",
+    14: "F2 Hard",
+    15: "F2 Wet",
+}
 _VISUAL_TYRE_MAP = {
     16: "Soft",
     17: "Medium",
@@ -648,6 +727,88 @@ _VISUAL_TYRE_MAP = {
     15: "Wet",
 }
 _ERS_MODE_MAP = {0: "None", 1: "Medium", 2: "Hotlap", 3: "Overtake"}
+_DRSD_REASON_MAP = {
+    0: "Wet track",
+    1: "Safety Car",
+    2: "Red Flag",
+    3: "Minimum lap not reached",
+}
+_PENALTY_TYPE_MAP = {
+    0: "Drive through",
+    1: "Stop Go",
+    2: "Grid penalty",
+    3: "Penalty reminder",
+    4: "Time penalty",
+    5: "Warning",
+    6: "Disqualified",
+    7: "Removed from formation lap",
+    8: "Parked too long timer",
+    9: "Tyre regulations",
+    10: "This lap invalidated",
+    11: "This and next lap invalidated",
+    12: "This lap invalidated without reason",
+    13: "This and next lap invalidated without reason",
+    14: "This and previous lap invalidated",
+    15: "This and previous lap invalidated without reason",
+    16: "Retired",
+    17: "Black flag timer",
+}
+_INFRINGEMENT_TYPE_MAP = {
+    0: "Blocking by slow driving",
+    1: "Blocking by wrong way driving",
+    2: "Reversing off the start line",
+    3: "Big collision",
+    4: "Small collision",
+    5: "Collision failed to hand back position",
+    6: "Collision failed to hand back multiple positions",
+    7: "Corner cutting gained time",
+    8: "Corner cutting overtake",
+    9: "Corner cutting multiple overtakes",
+    10: "Crossed pit exit lane",
+    11: "Ignoring blue flags",
+    12: "Ignoring yellow flags",
+    13: "Ignoring drive through",
+    14: "Too many drive throughs",
+    15: "Drive through reminder",
+    16: "Stop go reminder",
+    17: "Parked too long",
+    18: "Ignoring tyre regulations",
+    19: "Too many penalties",
+    20: "Multiple warnings",
+    21: "Approaching disqualification",
+    22: "Tyre regulations select single",
+    23: "Tyre regulations select multiple",
+    24: "Lap invalidated corner cutting",
+    25: "Lap invalidated running wide",
+    26: "Corner cutting ran wide gained time minor",
+    27: "Corner cutting ran wide gained time significant",
+    28: "Corner cutting ran wide gained time extreme",
+    29: "Lap invalidated wall riding",
+    30: "Lap invalidated flashback used",
+    31: "Lap invalidated reset to track",
+    32: "Blocking the pitlane",
+    33: "Jump start",
+    34: "Safety car to car collision",
+    35: "Safety car illegal overtake",
+    36: "Safety car exceeding allowed pace",
+    37: "Virtual safety car exceeding allowed pace",
+    38: "Formation lap below allowed speed",
+    39: "Formation lap parking",
+    40: "Retired mechanical failure",
+    41: "Retired terminally damaged",
+    42: "Safety car falling too far back",
+    43: "Black flag timer",
+    44: "Unserved stop go penalty",
+    45: "Unserved drive through penalty",
+    46: "Engine component change",
+    47: "Gearbox change",
+    48: "Parc Ferme change",
+    49: "League grid penalty",
+    50: "Retry penalty",
+    51: "Illegal time gain",
+    52: "Mandatory pitstop",
+    53: "Attribute assigned",
+}
 _TRACK_ID_MAP = {
     0: "Melbourne",
     1: "Paul Ricard",
@@ -790,12 +951,17 @@ class F125UDPListener:
             "damage": {},
             "weather": {},
             "setup": {},
+            "events": {},
         }
         # All 22/24 cars tracked by index (Participants + LapData + CarStatus)
         self._cars: dict[int, dict[str, Any]] = {}
         # 20-Zone Micro-Sector & Corner Engine
         self.micro_sectors = MicroSectorTracker()
         self._completed_laps: deque[dict[str, Any]] = deque(maxlen=6)
+        self._race_events: deque[dict[str, Any]] = deque(maxlen=32)
+        self._rival_penalties: deque[dict[str, Any]] = deque(maxlen=16)
+        self._retirements: deque[dict[str, Any]] = deque(maxlen=16)
+        self._penalties_served: deque[dict[str, Any]] = deque(maxlen=16)
 
         # Player lap tracking state for clean lap-completion detection
         self._player_lap_distance: float = -1.0
@@ -823,6 +989,9 @@ class F125UDPListener:
         self._controls_ring: deque[dict[str, float]] = deque(maxlen=60)
         self._last_controls_ring_ts: float = 0.0
         self._red_flag_active: bool = False
+        self._yellow_flag_sectors: tuple[int, ...] = ()
+        self._marshal_blue_flag: bool = False
+        self._status_blue_flag: bool = False
         self._paused: bool = False
         self._session_ended: bool = False
         self._race_event_seq: int = 0
@@ -898,6 +1067,14 @@ class F125UDPListener:
             self._latest_wheel_slip = None
             self._slip_events_ring.clear()
             self._completed_laps.clear()
+            self._race_events.clear()
+            self._rival_penalties.clear()
+            self._retirements.clear()
+            self._penalties_served.clear()
+            self.state["events"] = {}
+            self._yellow_flag_sectors = ()
+            self._marshal_blue_flag = False
+            self._status_blue_flag = False
             self.micro_sectors.configure_session(
                 self.micro_sectors.track,
                 self.micro_sectors.track_length_m,
@@ -991,10 +1168,11 @@ class F125UDPListener:
                     incoming_rain_pct = rain_pct
                     incoming_rain_min = t_offset
 
-        # Pit stop window (64 samples on F1 24/25 -> offset 156 + 512 = 668; +14 bytes to pit window)
+        # Pit stop window & lead-player speed units (64 samples on F1 24/25 -> offset 156 + 512 = 668)
         pit_info: dict[str, Any] = {}
         samples_cap = 64 if packet_format >= 2024 else 56
-        pit_offset = 156 + samples_cap * 8 + 14
+        after_weather = 156 + samples_cap * 8
+        pit_offset = after_weather + 14
         if len(data) >= pit_offset + 3:
             ideal_lap, latest_lap, rejoin_pos = struct.unpack_from("<BBB", data, pit_offset)
             if ideal_lap > 0 or latest_lap > 0:
@@ -1004,11 +1182,59 @@ class F125UDPListener:
                     "rejoin_pos": rejoin_pos,
                 }
 
+        # Lead player speed units: after_weather + 33 (offset 701 on F1 24/25, 637 on F1 23)
+        # 0 = MPH, 1 = KPH; defaults to KPH if packet is shorter or value is unrecognized
+        speed_unit = "KPH"
+        speed_units_offset = after_weather + 33
+        if len(data) > speed_units_offset:
+            raw_speed_unit = data[speed_units_offset]
+            if raw_speed_unit == 0:
+                speed_unit = "MPH"
+            elif raw_speed_unit == 1:
+                speed_unit = "KPH"
+
+        # Sector boundary fractions (prefer exact F1 24/25 sector start distances if valid)
+        s2_frac = 0.33
+        s3_frac = 0.67
+        if packet_format >= 2024 and len(data) >= after_weather + 85 and track_len > 0:
+            s2_dist, s3_dist = struct.unpack_from("<ff", data, after_weather + 77)
+            if (
+                math.isfinite(s2_dist)
+                and math.isfinite(s3_dist)
+                and 0.0 < s2_dist < s3_dist < float(track_len)
+            ):
+                s2_frac = s2_dist / float(track_len)
+                s3_frac = s3_dist / float(track_len)
+
+        # Parse MarshalZone[21] (offsets 48..153, 5 bytes each: <fb)
+        num_zones = min(max(int(_num_zones), 0), 21)
+        yellow_sectors_set: set[int] = set()
+        marshal_blue = False
+        for i in range(num_zones):
+            z_pos = 48 + i * _MARSHAL_ZONE_STRUCT.size
+            if z_pos + _MARSHAL_ZONE_STRUCT.size > len(data):
+                break
+            zone_start, zone_flag = _MARSHAL_ZONE_STRUCT.unpack_from(data, z_pos)
+            if not math.isfinite(zone_start):
+                continue
+            if zone_flag == 3:
+                if zone_start < s2_frac:
+                    yellow_sectors_set.add(1)
+                elif zone_start < s3_frac:
+                    yellow_sectors_set.add(2)
+                else:
+                    yellow_sectors_set.add(3)
+            elif zone_flag == 2:
+                marshal_blue = True
+        self._yellow_flag_sectors = tuple(sorted(yellow_sectors_set))
+        self._marshal_blue_flag = marshal_blue
+        blue_flag = bool(self._marshal_blue_flag or self._status_blue_flag)
+
         track_name = _TRACK_ID_MAP.get(track_id, "")
         sess_type_name = _SESSION_MAP.get(session_type, str(session_type))
         formula_id = int(_formula)
         formula_name = _FORMULA_MAP.get(formula_id, f"Unknown ({formula_id})")
-        is_f2 = formula_id in (2, 8, 9)
+        is_f2 = formula_id == 2
         self.micro_sectors.configure_session(
             track_name,
             float(track_len or 5000),
@@ -1027,8 +1253,11 @@ class F125UDPListener:
             "track_id": track_id,
             "track_len_m": track_len,
             "pit_limit_kph": pit_limit,
+            "speed_unit": speed_unit,
             "safety_car": _SC_MAP.get(sc_status, "NONE"),
             "red_flag": self._red_flag_active,
+            "yellow_flag_sectors": self._yellow_flag_sectors,
+            "blue_flag": blue_flag,
             "paused": self._paused,
             **({"pit_window": pit_info} if pit_info else {}),
         }
@@ -1045,6 +1274,7 @@ class F125UDPListener:
         if len(data) < 33:
             return
         code = data[29:33].decode("ascii", errors="ignore")
+        now = time.monotonic()
         if code == "RDFL":
             self._red_flag_active = True
             self.state["session"]["red_flag"] = True
@@ -1054,7 +1284,17 @@ class F125UDPListener:
             self._last_lifecycle_event = code
             self._red_flag_active = False
             self._player_flashback_this_lap = False
+            self._race_events.clear()
+            self._rival_penalties.clear()
+            self._retirements.clear()
+            self._penalties_served.clear()
+            self.state["events"] = {}
+            self._yellow_flag_sectors = ()
+            self._marshal_blue_flag = False
+            self._status_blue_flag = False
             self.state["session"]["red_flag"] = False
+            self.state["session"]["yellow_flag_sectors"] = ()
+            self.state["session"]["blue_flag"] = False
             self.state["session"]["session_ended"] = False
             self.state["session"]["last_lifecycle_event"] = code
         elif code in ("CHQF", "SEND"):
@@ -1075,7 +1315,191 @@ class F125UDPListener:
             self.state["lap"]["flashback_used"] = True
             self.state["session"]["safety_car"] = "NONE"
             self._red_flag_active = False
+            self._yellow_flag_sectors = ()
+            self._marshal_blue_flag = False
+            self._status_blue_flag = False
             self.state["session"]["red_flag"] = False
+            self.state["session"]["yellow_flag_sectors"] = ()
+            self.state["session"]["blue_flag"] = False
+        elif code == "DRSE":
+            rec = {"code": "DRSE", "ts": now}
+            self.state.setdefault("events", {})["drs_enabled"] = True
+            self._race_events.append(rec)
+        elif code == "DRSD":
+            if len(data) < 34:
+                return
+            reason_id = int(data[33])
+            reason = _DRSD_REASON_MAP.get(reason_id, f"Unknown ({reason_id})")
+            rec = {"code": "DRSD", "reason_id": reason_id, "reason": reason, "ts": now}
+            self.state.setdefault("events", {})["drs_enabled"] = False
+            self.state["events"]["drs_disabled_reason"] = reason
+            self._race_events.append(rec)
+        elif code == "PENA":
+            if len(data) < 40:
+                return
+            (
+                penalty_type,
+                infringement_type,
+                vehicle_idx,
+                other_vehicle_idx,
+                penalty_time,
+                lap_num,
+                places_gained,
+            ) = _PENA_STRUCT.unpack_from(data, 33)
+            v_idx = int(vehicle_idx)
+            p_type = int(penalty_type)
+            i_type = int(infringement_type)
+            time_s = int(penalty_time) if int(penalty_time) < 255 else None
+            is_player = v_idx == self._player_idx
+            car = self._cars.get(v_idx, {})
+            driver_name = str(car.get("name") or ("Player" if is_player else f"Car#{v_idx}"))
+            rec = {
+                "code": "PENA",
+                "penalty_type": p_type,
+                "penalty_label": _PENALTY_TYPE_MAP.get(p_type, f"Penalty ({p_type})"),
+                "infringement_type": i_type,
+                "infringement_label": _INFRINGEMENT_TYPE_MAP.get(i_type, f"Infringement ({i_type})"),
+                "vehicle_idx": v_idx,
+                "other_vehicle_idx": int(other_vehicle_idx),
+                "time_s": time_s,
+                "lap_num": int(lap_num),
+                "places_gained": int(places_gained),
+                "is_player": is_player,
+                "driver": driver_name,
+                "ts": now,
+            }
+            if is_player:
+                self.state.setdefault("events", {})["last_player_penalty"] = rec
+                self._race_events.append(rec)
+            else:
+                self._rival_penalties.append(rec)
+                self.state.setdefault("events", {})["rival_penalties"] = list(self._rival_penalties)
+                rival_car = self._cars.setdefault(v_idx, {})
+                rival_car["last_penalty"] = rec
+                if p_type == 4 and time_s:
+                    rival_car["penalty_time_s"] = int(rival_car.get("penalty_time_s") or 0) + time_s
+        elif code == "RTMT":
+            if len(data) < 34:
+                return
+            v_idx = int(data[33])
+            car = self._cars.setdefault(v_idx, {})
+            car["retired"] = True
+            driver_name = str(car.get("name") or f"Car#{v_idx}")
+            player_pos = int(
+                self.state.get("lap", {}).get("pos")
+                or self._cars.get(self._player_idx, {}).get("pos")
+                or 0
+            )
+            rival_pos = int(car.get("pos") or 0)
+            ahead_of_player = (
+                v_idx != self._player_idx
+                and player_pos > 0
+                and rival_pos > 0
+                and rival_pos < player_pos
+            )
+            rec = {
+                "code": "RTMT",
+                "vehicle_idx": v_idx,
+                "driver": driver_name,
+                "rival_pos": rival_pos or None,
+                "player_pos": player_pos or None,
+                "ahead_of_player": ahead_of_player,
+                "ts": now,
+            }
+            self._retirements.append(rec)
+            self.state.setdefault("events", {})["retirements"] = list(self._retirements)
+            self._race_events.append(rec)
+        elif code == "TMPT":
+            if len(data) < 34:
+                return
+            v_idx = int(data[33])
+            if v_idx == self._player_idx:
+                return
+            player_team = self._cars.get(self._player_idx, {}).get("team_id")
+            car = self._cars.get(v_idx, {})
+            car_team = car.get("team_id")
+            if player_team is not None and car_team is not None and car_team != player_team:
+                return
+            rec = {
+                "code": "TMPT",
+                "vehicle_idx": v_idx,
+                "driver": str(car.get("name") or ""),
+                "is_teammate": True,
+                "ts": now,
+            }
+            self.state.setdefault("events", {})["teammate_pit"] = rec
+            self._race_events.append(rec)
+        elif code == "FTLP":
+            if len(data) < 38:
+                return
+            v_idx_raw, lap_time = _FTLP_STRUCT.unpack_from(data, 33)
+            if not (math.isfinite(lap_time) and lap_time > 0.0):
+                return
+            v_idx = int(v_idx_raw)
+            is_player = v_idx == self._player_idx
+            car = self._cars.get(v_idx, {})
+            driver_name = str(car.get("name") or ("You" if is_player else f"Car#{v_idx}"))
+            lap_time_ms = int(round(float(lap_time) * 1000.0))
+            rec = {
+                "code": "FTLP",
+                "vehicle_idx": v_idx,
+                "is_player": is_player,
+                "driver": driver_name,
+                "lap_time_s": round(float(lap_time), 3),
+                "lap_time_str": format_lap_time_ms(lap_time_ms),
+                "ts": now,
+            }
+            self.state.setdefault("events", {})["fastest_lap"] = rec
+            self._race_events.append(rec)
+        elif code == "DTSV":
+            if len(data) < 34:
+                return
+            v_idx = int(data[33])
+            is_player = v_idx == self._player_idx
+            car = self._cars.get(v_idx, {})
+            rec = {
+                "code": "DTSV",
+                "vehicle_idx": v_idx,
+                "is_player": is_player,
+                "driver": str(car.get("name") or ("Player" if is_player else f"Car#{v_idx}")),
+                "ts": now,
+            }
+            self._penalties_served.append(rec)
+            self.state.setdefault("events", {})["penalties_served"] = list(self._penalties_served)
+            if is_player:
+                self._race_events.append(rec)
+        elif code == "SGSV":
+            if len(data) < 34:
+                return
+            if len(data) >= 38:
+                v_idx_raw, raw_stop = _SGSV_STRUCT.unpack_from(data, 33)
+                v_idx = int(v_idx_raw)
+                stop_time_s = round(float(raw_stop), 2) if (math.isfinite(raw_stop) and raw_stop > 0.0) else None
+            else:
+                v_idx = int(data[33])
+                stop_time_s = None
+            is_player = v_idx == self._player_idx
+            car = self._cars.get(v_idx, {})
+            rec = {
+                "code": "SGSV",
+                "vehicle_idx": v_idx,
+                "is_player": is_player,
+                "driver": str(car.get("name") or ("Player" if is_player else f"Car#{v_idx}")),
+                "stop_time_s": stop_time_s,
+                "ts": now,
+            }
+            self._penalties_served.append(rec)
+            self.state.setdefault("events", {})["penalties_served"] = list(self._penalties_served)
+            if is_player:
+                self._race_events.append(rec)
+
+    def pop_race_events(self) -> list[dict[str, Any]]:
+        """Drain and return queued structured Packet 3 racecraft events in FIFO order."""
+        if not self._race_events:
+            return []
+        events = list(self._race_events)
+        self._race_events.clear()
+        return events
 
     def _parse_motion_ex(self, data: bytes, now: float) -> None:
         """Parse F1 25 Packet 13 (Motion Ex, 273 bytes, player-only) at ~20 Hz for wheelSlipRatio[4]."""
@@ -1148,6 +1572,7 @@ class F125UDPListener:
             if name:
                 car["name"] = name
             car["ai"] = bool(ai_ctrl)
+            car["team_id"] = int(_team_id)
             car["race_num"] = race_num
 
     def _parse_lap(self, data: bytes, player_idx: int) -> None:
@@ -1612,6 +2037,7 @@ class F125UDPListener:
             c_vals = _STATUS_STRUCT.unpack_from(data, 29 + idx * stride)
             car = self._cars.setdefault(idx, {})
             car["compound"] = _VISUAL_TYRE_MAP.get(c_vals[14], str(c_vals[14]))
+            car["actual_compound"] = _ACTUAL_TYRE_MAP.get(c_vals[13], str(c_vals[13]))
             car["tyre_age"] = int(c_vals[15])
 
         vals = _STATUS_STRUCT.unpack_from(data, 29 + player_idx * stride)
@@ -1646,6 +2072,9 @@ class F125UDPListener:
         if net_paused:
             self._paused = True
 
+        self._status_blue_flag = int(fia_flag) == 2
+        self.state["session"]["blue_flag"] = bool(self._marshal_blue_flag or self._status_blue_flag)
+
         self.state["fuel"] = {
             "kg": round(fuel_kg, 2),
             "margin_laps": round(fuel_rem_laps, 2),
@@ -1654,6 +2083,7 @@ class F125UDPListener:
         self.state["tyres"].update(
             {
                 "compound": _VISUAL_TYRE_MAP.get(visual_comp, str(visual_comp)),
+                "actual_compound": _ACTUAL_TYRE_MAP.get(_actual_comp, str(_actual_comp)),
                 "age_laps": tyre_age,
             }
         )
@@ -1673,14 +2103,16 @@ class F125UDPListener:
         if not num_cars or player_idx >= num_cars:
             return
         offset = 29 + player_idx * stride
+        blisters: tuple[int, int, int, int] | None = None
         if stride >= 46:
             # F1 25 CarDamageData (46 bytes/car, 22 cars = 1041 B total): includes tyreBlisters[4] before wing damage
             vals = _DAMAGE_PREFIX.unpack_from(data, offset)
             if len(vals) < 26:
                 return
             wear_rl, wear_rr, wear_fl, wear_fr = vals[0:4]
+            blisters = (int(vals[12]), int(vals[13]), int(vals[14]), int(vals[15]))
             fl_wing, fr_wing, rear_wing, floor, diffuser, sidepod = vals[16:22]
-            drs_fault, _ers_fault, gearbox_dmg, engine_dmg = vals[22:26]
+            drs_fault, ers_fault, gearbox_dmg, engine_dmg = vals[22:26]
         else:
             # Legacy F1 24 CarDamageData (42 bytes/car, no tyreBlisters[4])
             vals = _DAMAGE_PREFIX_LEGACY.unpack_from(data, offset)
@@ -1688,7 +2120,7 @@ class F125UDPListener:
                 return
             wear_rl, wear_rr, wear_fl, wear_fr = vals[0:4]
             fl_wing, fr_wing, rear_wing, floor, diffuser, sidepod = vals[12:18]
-            drs_fault, _ers_fault, gearbox_dmg, engine_dmg = vals[18:22]
+            drs_fault, ers_fault, gearbox_dmg, engine_dmg = vals[18:22]
 
         if all(math.isfinite(w) for w in (wear_rl, wear_rr, wear_fl, wear_fr)):
             wear_dict = {
@@ -1698,6 +2130,13 @@ class F125UDPListener:
                 "FR": round(float(wear_fr), 1),
             }
             self.state["tyres"]["wear_pct"] = wear_dict
+        if blisters is not None:
+            self.state["tyres"]["blisters_pct"] = {
+                "RL": blisters[0],
+                "RR": blisters[1],
+                "FL": blisters[2],
+                "FR": blisters[3],
+            }
         self.state["damage"] = {
             "fl_wing_pct": fl_wing,
             "fr_wing_pct": fr_wing,
@@ -1706,6 +2145,7 @@ class F125UDPListener:
             "diffuser_pct": diffuser,
             "sidepod_pct": sidepod,
             "drs_fault": bool(drs_fault),
+            "ers_fault": bool(ers_fault),
             "gearbox_pct": gearbox_dmg,
             "engine_pct": engine_dmg,
         }
@@ -1827,10 +2267,21 @@ class F125UDPListener:
         sess_name = str(sess.get("type", ""))
         sc_enum = SafetyCar.from_value(sess.get("safety_car", "NONE")) or SafetyCar.NONE
         wear_raw = tyres.get("wear_pct")
+        blisters_raw = tyres.get("blisters_pct")
+        blisters_clean = (
+            {str(k): int(v) for k, v in blisters_raw.items() if isinstance(v, (int, float))}
+            if isinstance(blisters_raw, dict) and blisters_raw
+            else None
+        )
         dmg_obj = Damage(
             wing_fl=int(damage["fl_wing_pct"]) if "fl_wing_pct" in damage and damage["fl_wing_pct"] is not None else None,
             wing_fr=int(damage["fr_wing_pct"]) if "fr_wing_pct" in damage and damage["fr_wing_pct"] is not None else None,
             floor=int(damage["floor_pct"]) if "floor_pct" in damage and damage["floor_pct"] is not None else None,
+            drs_fault=bool(damage.get("drs_fault", False)),
+            ers_fault=bool(damage.get("ers_fault", False)),
+            gearbox_pct=int(damage["gearbox_pct"]) if "gearbox_pct" in damage and damage["gearbox_pct"] is not None else None,
+            engine_pct=int(damage["engine_pct"]) if "engine_pct" in damage and damage["engine_pct"] is not None else None,
+            blisters_pct=blisters_clean,
         )
         return RaceState(
             session=Session.from_name(sess_name),
@@ -1838,11 +2289,14 @@ class F125UDPListener:
             formula=str(sess.get("formula") or "Unknown"),
             has_ers=sess.get("has_ers") if isinstance(sess.get("has_ers"), bool) else None,
             track=str(sess.get("track", "")),
+            speed_unit=str(sess.get("speed_unit") or "KPH"),
             session_ended=bool(sess.get("session_ended", self._session_ended)),
             active=True,
             paused=self._paused,
             safety_car=sc_enum,
             red_flag=bool(sess.get("red_flag", False)),
+            yellow_flag_sectors=tuple(sess.get("yellow_flag_sectors") or ()),
+            blue_flag=bool(sess.get("blue_flag", False)),
             weather=str(weather["current"]) if "current" in weather and weather["current"] else None,
             incoming_rain_pct=(
                 int(weather["incoming_rain_pct"])
@@ -1852,6 +2306,7 @@ class F125UDPListener:
             incoming_rain_min=weather.get("incoming_rain_min"),
             damage=dmg_obj,
             tyre_wear=dict(wear_raw) if isinstance(wear_raw, dict) and wear_raw else None,
+            blisters_pct=dict(blisters_clean) if blisters_clean is not None else None,
             fuel_margin_laps=fuel.get("margin_laps"),
             peak_tyre_temp_c=peak_tyre_c,
             peak_brake_temp_c=peak_brk_c,
@@ -2223,6 +2678,9 @@ class TelemetryBridge:
             "weather": udp_weather or ({"current": snap_alert.weather} if snap_alert.weather else None),
             "safety_car": udp_sess.get("safety_car") or snap_alert.safety_car,
             "red_flag": bool(udp_sess.get("red_flag") or snap_alert.red_flag),
+            "yellow_flag_sectors": list(udp_sess.get("yellow_flag_sectors") or ()),
+            "blue_flag": bool(udp_sess.get("blue_flag") or snap_alert.blue_flag),
+            "speed_unit": str(udp_sess.get("speed_unit") or "KPH"),
             "pit_rejoin": udp_sess.get("pit_window"),
             "last_lap_summary": last_lap_summary,
             "pit_wall_brief": model_eval.get("brief"),
@@ -2345,6 +2803,12 @@ class TelemetryBridge:
             self._cached_models_json = compact_json({"scope": "models", **model_eval}, max_chars=4000)
             return model_eval
         return self._cached_models or {}
+
+    def pop_race_events(self) -> list[dict[str, Any]]:
+        """Drain queued structured Packet 3 racecraft events from the UDP listener."""
+        if self.udp is None:
+            return []
+        return self.udp.pop_race_events()
 
     def pop_completed_lap(self) -> dict[str, Any] | None:
         """Pop the latest completed valid timed lap event, persisting any new all-time PB."""
@@ -2470,9 +2934,13 @@ class TelemetryBridge:
                 out["flags_and_penalties"] = {
                     "safety_car": self.udp.state.get("session", {}).get("safety_car"),
                     "red_flag": self.udp.state.get("session", {}).get("red_flag"),
+                    "yellow_flag_sectors": self.udp.state.get("session", {}).get("yellow_flag_sectors"),
+                    "blue_flag": self.udp.state.get("session", {}).get("blue_flag"),
                     "penalties_s": self.udp.state.get("lap", {}).get("penalties_s"),
                     "warnings": self.udp.state.get("lap", {}).get("warnings"),
                 }
+                if self.udp.state.get("events"):
+                    out["udp_events"] = self.udp.state["events"]
             return compact_json(out, max_chars=2200)
 
         # Default scope="player": instant <1 ms in-memory cache hit!

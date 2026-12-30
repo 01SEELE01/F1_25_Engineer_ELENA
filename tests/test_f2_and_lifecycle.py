@@ -71,7 +71,7 @@ def _build_event_pkt(code: str, frame_id: int = 2, session_uid: int = 99999) -> 
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("formula_id", [2, 8, 9])
+@pytest.mark.parametrize("formula_id", [2])
 def test_f2_formula_ids_detected_with_no_ers(formula_id: int) -> None:
     udp = F125UDPListener()
     udp._handle_packet(_build_session_pkt(formula_id=formula_id))
@@ -88,6 +88,9 @@ def test_f2_formula_ids_detected_with_no_ers(formula_id: int) -> None:
         (3, "F1 Generic"),
         (4, "Beta"),
         (6, "Esports"),
+        (8, "F1 World"),
+        (9, "F1 Elimination"),
+        (13, "F1 26"),
     ],
 )
 def test_f1_and_other_formula_ids_preserve_ers_enabled(formula_id: int, expected_name: str) -> None:

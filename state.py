@@ -117,11 +117,16 @@ class SafetyCar(Enum):
 
 @dataclass(frozen=True)
 class Damage:
-    """Typed aero damage readings (`None` = not reported; `0` = explicitly 0%)."""
+    """Typed car damage readings (`None` = not reported; `0` = explicitly 0%)."""
 
     wing_fl: int | None = None
     wing_fr: int | None = None
     floor: int | None = None
+    drs_fault: bool = False
+    ers_fault: bool = False
+    gearbox_pct: int | None = None
+    engine_pct: int | None = None
+    blisters_pct: dict[str, int] | None = None
 
     def merge(self, fallback: "Damage") -> "Damage":
         """Prefer non-None readings from `self`, falling back to `fallback`."""
@@ -129,6 +134,15 @@ class Damage:
             wing_fl=self.wing_fl if self.wing_fl is not None else fallback.wing_fl,
             wing_fr=self.wing_fr if self.wing_fr is not None else fallback.wing_fr,
             floor=self.floor if self.floor is not None else fallback.floor,
+            drs_fault=self.drs_fault or fallback.drs_fault,
+            ers_fault=self.ers_fault or fallback.ers_fault,
+            gearbox_pct=self.gearbox_pct if self.gearbox_pct is not None else fallback.gearbox_pct,
+            engine_pct=self.engine_pct if self.engine_pct is not None else fallback.engine_pct,
+            blisters_pct=(
+                dict(self.blisters_pct)
+                if self.blisters_pct is not None
+                else (dict(fallback.blisters_pct) if fallback.blisters_pct is not None else None)
+            ),
         )
 
 
@@ -146,12 +160,20 @@ class AlertSnapshot:
     session_type: str = ""
     safety_car: str = "NONE"  # NONE | FULL_SC | VSC | FORMATION
     red_flag: bool = False
+    yellow_flag_sectors: tuple[int, ...] = ()
+    blue_flag: bool = False
     weather: str = "Clear"
     incoming_rain_pct: int = 0
     incoming_rain_min: int | None = None
     fl_wing_damage: int | None = None
     fr_wing_damage: int | None = None
     floor_damage: int | None = None
+    blisters_pct: dict[str, int] | None = None
+    drs_fault: bool = False
+    ers_fault: bool = False
+    gearbox_pct: int | None = None
+    engine_pct: int | None = None
+    has_ers: bool | None = None
     tyre_wear: dict[str, float] = field(default_factory=dict)  # RL, RR, FL, FR (%)
     fuel_margin_laps: float | None = None
     brake: float = 0.0
@@ -182,6 +204,7 @@ class RaceState:
     formula: str = "Unknown"
     has_ers: bool | None = None
     track: str = ""
+    speed_unit: str = "KPH"
     session_ended: bool | None = None
     active: bool = False
     paused: bool | None = None
@@ -189,6 +212,8 @@ class RaceState:
     # Flags
     safety_car: SafetyCar | None = None
     red_flag: bool | None = None
+    yellow_flag_sectors: tuple[int, ...] = ()
+    blue_flag: bool = False
 
     # Weather
     weather: str | None = None
@@ -198,6 +223,7 @@ class RaceState:
     # Car health & consumables
     damage: Damage = field(default_factory=Damage)
     tyre_wear: dict[str, float] | None = None
+    blisters_pct: dict[str, int] | None = None
     fuel_margin_laps: float | None = None
     peak_tyre_temp_c: int | None = None
     peak_brake_temp_c: int | None = None
@@ -219,12 +245,24 @@ class RaceState:
             session_type=self.session_name,
             safety_car=self.safety_car.value if self.safety_car is not None else SafetyCar.NONE.value,
             red_flag=bool(self.red_flag) if self.red_flag is not None else False,
+            yellow_flag_sectors=tuple(self.yellow_flag_sectors),
+            blue_flag=bool(self.blue_flag),
             weather=self.weather if self.weather is not None else "Clear",
             incoming_rain_pct=self.incoming_rain_pct if self.incoming_rain_pct is not None else 0,
             incoming_rain_min=self.incoming_rain_min,
             fl_wing_damage=self.damage.wing_fl,
             fr_wing_damage=self.damage.wing_fr,
             floor_damage=self.damage.floor,
+            blisters_pct=(
+                dict(self.blisters_pct)
+                if self.blisters_pct is not None
+                else (dict(self.damage.blisters_pct) if self.damage.blisters_pct is not None else None)
+            ),
+            drs_fault=bool(self.damage.drs_fault),
+            ers_fault=bool(self.damage.ers_fault),
+            gearbox_pct=self.damage.gearbox_pct,
+            engine_pct=self.damage.engine_pct,
+            has_ers=self.has_ers,
             tyre_wear=dict(self.tyre_wear) if self.tyre_wear is not None else {},
             fuel_margin_laps=self.fuel_margin_laps,
             brake=self.brake if self.brake is not None else 0.0,
@@ -256,11 +294,16 @@ def merge_race_states(primary: RaceState, fallback: RaceState) -> RaceState:
         formula=_known_formula(primary.formula) or _known_formula(fallback.formula) or "Unknown",
         has_ers=primary.has_ers if primary.has_ers is not None else fallback.has_ers,
         track=primary.track or fallback.track,
+        speed_unit=primary.speed_unit if primary.speed_unit in ("MPH", "KPH") else fallback.speed_unit,
         session_ended=primary.session_ended if primary.session_ended is not None else fallback.session_ended,
         active=primary.active or fallback.active,
         paused=primary.paused if primary.paused is not None else fallback.paused,
         safety_car=primary.safety_car if primary.safety_car is not None else fallback.safety_car,
         red_flag=primary.red_flag if primary.red_flag is not None else fallback.red_flag,
+        yellow_flag_sectors=(
+            primary.yellow_flag_sectors if primary.yellow_flag_sectors else fallback.yellow_flag_sectors
+        ),
+        blue_flag=primary.blue_flag or fallback.blue_flag,
         weather=primary.weather if primary.weather is not None else fallback.weather,
         incoming_rain_pct=(
             primary.incoming_rain_pct if primary.incoming_rain_pct is not None else fallback.incoming_rain_pct
@@ -273,6 +316,11 @@ def merge_race_states(primary: RaceState, fallback: RaceState) -> RaceState:
             dict(primary.tyre_wear)
             if primary.tyre_wear is not None
             else (dict(fallback.tyre_wear) if fallback.tyre_wear is not None else None)
+        ),
+        blisters_pct=(
+            dict(primary.blisters_pct)
+            if primary.blisters_pct is not None
+            else (dict(fallback.blisters_pct) if fallback.blisters_pct is not None else None)
         ),
         fuel_margin_laps=(
             primary.fuel_margin_laps if primary.fuel_margin_laps is not None else fallback.fuel_margin_laps

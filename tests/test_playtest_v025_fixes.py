@@ -606,5 +606,5 @@ def test_post_session_wrapup_writes_to_session_log_before_close_and_creates_pers
 
 
 def test_version_bumped_to_v025() -> None:
-    assert config.APP_VERSION == "0.2.5-beta"
-    assert config.APP_VERSION_LABEL == "v0.2.5 (Early Beta)"
+    assert config.APP_VERSION == "0.3.0-beta"
+    assert config.APP_VERSION_LABEL == "v0.3.0 (Early Beta)"

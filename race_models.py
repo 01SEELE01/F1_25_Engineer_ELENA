@@ -357,6 +357,7 @@ class PitWallModelEngine:
         inner_c: dict[str, Any],
         brakes_c: dict[str, Any],
         compound: str,
+        blisters_pct: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         comp_low = (compound or "").strip().lower()
         if "wet" in comp_low:
@@ -409,8 +410,26 @@ class PitWallModelEngine:
             peak_brake_c = None
             brake_status = "unknown"
 
+        blister_vals = {
+            w: int(blisters_pct[w])
+            for w in WHEEL_ORDER
+            if isinstance(blisters_pct, dict) and w in blisters_pct and isinstance(blisters_pct[w], (int, float))
+        }
+        if blister_vals:
+            peak_blister_wheel = max(blister_vals, key=lambda k: blister_vals[k])
+            peak_blister_pct: int | None = blister_vals[peak_blister_wheel]
+        else:
+            peak_blister_wheel = None
+            peak_blister_pct = None
+
+        blister_tag = (
+            f"blistering {peak_blister_wheel} {peak_blister_pct}%"
+            if (peak_blister_pct is not None and peak_blister_pct >= 25)
+            else ""
+        )
+
         if tyre_status == "unknown" and brake_status == "unknown":
-            verdict = "No thermal data yet"
+            verdict = f"Blistering — {blister_tag}" if blister_tag else "No thermal data yet"
         else:
             t_lbl = (
                 f"{comp_class}s {peak_tyre_c}C {peak_wheel} ({tyre_status})"
@@ -422,16 +441,17 @@ class PitWallModelEngine:
                 if peak_brake_c is not None
                 else "brakes n/a"
             )
+            suffix = f", {blister_tag}" if blister_tag else ""
             if tyre_status == "critical" or brake_status == "critical":
-                verdict = f"CRITICAL — {t_lbl}, {b_lbl}"
+                verdict = f"CRITICAL — {t_lbl}, {b_lbl}{suffix}"
             elif tyre_status == "hot" or brake_status == "hot":
-                verdict = f"Hot — {t_lbl}, {b_lbl}"
+                verdict = f"Hot — {t_lbl}, {b_lbl}{suffix}"
             elif tyre_status == "cold":
-                verdict = f"Cold tyres — {t_lbl}, {b_lbl}"
+                verdict = f"Cold tyres — {t_lbl}, {b_lbl}{suffix}"
             else:
-                verdict = f"Nominal — {t_lbl}, {b_lbl}"
+                verdict = f"Nominal — {t_lbl}, {b_lbl}{suffix}"
 
-        return {
+        out: dict[str, Any] = {
             "verdict": verdict,
             "compound_class": comp_class,
             "tyre_status": tyre_status,
@@ -439,7 +459,12 @@ class PitWallModelEngine:
             "peak_tyre_wheel": peak_wheel,
             "brake_status": brake_status,
             "peak_brake_c": peak_brake_c,
+            "peak_blister_pct": peak_blister_pct,
+            "peak_blister_wheel": peak_blister_wheel,
         }
+        if blister_vals:
+            out["blisters_pct"] = blister_vals
+        return out
 
     def _model_fuel(
         self,
@@ -693,7 +718,13 @@ class PitWallModelEngine:
             "crossover_compound": crossover_compound,
         }
 
-    def _model_car_health(self, *, damage: dict[str, Any]) -> dict[str, Any]:
+    def _model_car_health(
+        self,
+        *,
+        damage: dict[str, Any],
+        has_ers: bool | None = None,
+    ) -> dict[str, Any]:
+        eff_has_ers = (self.has_ers if has_ers is None else bool(has_ers)) is not False
         fl_w = int(damage.get("fl_wing_pct") or 0)
         fr_w = int(damage.get("fr_wing_pct") or 0)
         r_w = int(damage.get("rear_wing_pct") or 0)
@@ -703,6 +734,7 @@ class PitWallModelEngine:
         gearbox = int(damage.get("gearbox_pct") or 0)
         engine = int(damage.get("engine_pct") or 0)
         drs_fault = bool(damage.get("drs_fault", False))
+        ers_fault = bool(damage.get("ers_fault", False)) and eff_has_ers
 
         issues: list[str] = []
         if fl_w >= 5:
@@ -719,6 +751,8 @@ class PitWallModelEngine:
             issues.append(f"sidepod {sidepod}%")
         if drs_fault:
             issues.append("DRS fault")
+        if ers_fault:
+            issues.append("ERS fault")
         if gearbox >= 60:
             issues.append(f"gearbox {gearbox}%")
         if engine >= 70:
@@ -746,6 +780,8 @@ class PitWallModelEngine:
             "fr_wing_pct": fr_w,
             "rear_wing_pct": r_w,
             "floor_pct": floor,
+            "drs_fault": drs_fault,
+            "ers_fault": ers_fault,
             "issues": issues,
         }
 
@@ -1248,6 +1284,7 @@ class PitWallModelEngine:
             inner_c=tyres_d.get("inner_c") or {},
             brakes_c=tyres_d.get("brakes_c") or {},
             compound=str(tyres_d.get("compound") or ""),
+            blisters_pct=tyres_d.get("blisters_pct") if isinstance(tyres_d.get("blisters_pct"), dict) else None,
         )
         m_fuel = self._model_fuel(
             fuel_kg=fuel_kg,
@@ -1270,7 +1307,7 @@ class PitWallModelEngine:
             session_type=eff_sess,
         )
         m_weather = self._model_weather(weather=weather_d)
-        m_car_health = self._model_car_health(damage=damage_d)
+        m_car_health = self._model_car_health(damage=damage_d, has_ers=self.has_ers)
         m_driver_inputs = self._model_driver_inputs(
             track=eff_track,
             last_lap_analysis=last_lap_analysis or {},

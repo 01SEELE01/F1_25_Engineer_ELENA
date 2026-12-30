@@ -148,6 +148,14 @@ def _alert_cue_key(text: str) -> str:
         return "race:vsc"
     if "safety car" in low:
         return "race:safety_car"
+    if "yellow flag" in low:
+        return "race:yellow_flag"
+    if "blue flag" in low:
+        return "race:blue_flag"
+    if "blister" in low:
+        return "race:blister"
+    if "mechanical fault" in low or "drs fault" in low or "ers fault" in low or "gearbox damage" in low or "engine damage" in low:
+        return "race:mech_fault"
     if "aero damage" in low or "wing" in low or "floor" in low:
         return "race:aero_damage"
     if "rain" in low or "weather" in low or "drying" in low:
@@ -157,6 +165,190 @@ def _alert_cue_key(text: str) -> str:
     if "fuel margin" in low:
         return "race:fuel"
     return "race:alert"
+
+
+_TRACK_LIMIT_INFRINGEMENTS = frozenset({7, 8, 9, 24, 25, 26, 27, 28})
+
+
+class RaceEventDispatcher:
+    """Routes structured Packet 3 racecraft events through `SpeechArbiter`.
+
+    Enforces global session/pause/on-track suppression, session-type gating,
+    fastest-lap cooldown and deduplication, and SC/Red Flag DRSD de-duplication.
+    """
+
+    FASTEST_LAP_COOLDOWN_S: float = 60.0
+    SC_DRSD_SUPPRESS_WINDOW_S: float = 20.0
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._last_ftlp_ts: float | None = None
+        self._last_ftlp_sig: tuple[int | None, float | None] | None = None
+        self._last_sc_alert_ts: float | None = None
+        self._last_red_flag_alert_ts: float | None = None
+
+    def reset(self) -> None:
+        self._last_ftlp_ts = None
+        self._last_ftlp_sig = None
+        self._last_sc_alert_ts = None
+        self._last_red_flag_alert_ts = None
+
+    def note_safety_alert(self, *, safety_car: bool = False, red_flag: bool = False) -> None:
+        now = self._clock()
+        if safety_car:
+            self._last_sc_alert_ts = now
+        if red_flag:
+            self._last_red_flag_alert_ts = now
+
+    def process(
+        self,
+        events: list[dict[str, Any]],
+        arbiter: SpeechArbiter,
+        *,
+        session_type: str,
+        session_ended: bool,
+        paused: bool,
+        on_track: bool,
+        log: Callable[[str], None] | None = None,
+    ) -> list[str]:
+        """Convert structured Packet 3 event records into SpeechArbiter cues."""
+        if not events or session_ended or paused or not on_track:
+            return []
+
+        sess = Session.from_name(session_type)
+        is_race = sess is Session.RACE
+        now = self._clock()
+        submitted_keys: list[str] = []
+
+        for ev in events:
+            code = str(ev.get("code") or "")
+            if code == "DRSE":
+                if not is_race:
+                    continue
+                cue = "[RACE EVENT] DRS is now enabled. Give a brief pit-wall callout."
+                if log:
+                    log(f"[Event] {cue}")
+                arbiter.submit(cue, Priority.ALERT, ttl_s=10.0, key="race:drs")
+                submitted_keys.append("race:drs")
+
+            elif code == "DRSD":
+                if not is_race:
+                    continue
+                reason_id = ev.get("reason_id")
+                if (
+                    reason_id == 1
+                    and self._last_sc_alert_ts is not None
+                    and (now - self._last_sc_alert_ts) <= self.SC_DRSD_SUPPRESS_WINDOW_S
+                ):
+                    continue
+                if (
+                    reason_id == 2
+                    and self._last_red_flag_alert_ts is not None
+                    and (now - self._last_red_flag_alert_ts) <= self.SC_DRSD_SUPPRESS_WINDOW_S
+                ):
+                    continue
+                reason = str(ev.get("reason") or "track conditions")
+                cue = f"[RACE EVENT] DRS disabled ({reason}). Inform the driver briefly."
+                if log:
+                    log(f"[Event] {cue}")
+                arbiter.submit(cue, Priority.ALERT, ttl_s=10.0, key="race:drs")
+                submitted_keys.append("race:drs")
+
+            elif code == "PENA":
+                if not ev.get("is_player"):
+                    continue
+                if sess in (Session.TIME_TRIAL, Session.UNKNOWN):
+                    continue
+                p_type = int(ev.get("penalty_type", -1))
+                i_type = int(ev.get("infringement_type", -1))
+                time_s = ev.get("time_s")
+                inf_lbl = str(ev.get("infringement_label") or "")
+
+                if p_type == 5:
+                    if i_type in _TRACK_LIMIT_INFRINGEMENTS:
+                        desc = "Track-limits warning"
+                    else:
+                        desc = f"Stewards warning ({inf_lbl})" if inf_lbl else "Stewards warning"
+                elif p_type == 4:
+                    desc = f"{time_s}-second time penalty" if time_s else "Time penalty"
+                elif p_type == 0:
+                    desc = "Drive-through penalty"
+                elif p_type == 1:
+                    desc = f"{time_s}-second stop-go penalty" if time_s else "Stop-go penalty"
+                elif p_type == 2:
+                    desc = "Grid penalty"
+                elif p_type == 6:
+                    desc = "Disqualification"
+                else:
+                    desc = str(ev.get("penalty_label") or "Stewards penalty")
+
+                reason_part = f" for {inf_lbl}" if (inf_lbl and p_type != 5) else ""
+                cue = f"[RACE EVENT] {desc}{reason_part}. Give a crisp 1-sentence radio update."
+                if log:
+                    log(f"[Event] {cue}")
+                arbiter.submit(cue, Priority.ALERT, ttl_s=15.0, key="race:penalty")
+                submitted_keys.append("race:penalty")
+
+            elif code == "RTMT":
+                if not is_race or not ev.get("ahead_of_player"):
+                    continue
+                driver = str(ev.get("driver") or "Car ahead")
+                r_pos = ev.get("rival_pos")
+                pos_txt = f" (P{r_pos})" if r_pos else ""
+                cue = f"[RACE EVENT] {driver}{pos_txt} ahead of you has retired from the race. Inform the driver briefly."
+                if log:
+                    log(f"[Event] {cue}")
+                arbiter.submit(cue, Priority.CHATTER, ttl_s=12.0, key="race:retirement")
+                submitted_keys.append("race:retirement")
+
+            elif code == "TMPT":
+                if not is_race or not ev.get("is_teammate", True):
+                    continue
+                driver = str(ev.get("driver") or "").strip()
+                who = f"Teammate ({driver})" if driver else "Your teammate"
+                cue = f"[RACE EVENT] {who} is entering the pits. Give a brief pit-wall note."
+                if log:
+                    log(f"[Event] {cue}")
+                arbiter.submit(cue, Priority.CHATTER, ttl_s=10.0, key="race:teammate_pit")
+                submitted_keys.append("race:teammate_pit")
+
+            elif code == "FTLP":
+                if not is_race:
+                    continue
+                sig = (ev.get("vehicle_idx"), ev.get("lap_time_s"))
+                if sig == self._last_ftlp_sig:
+                    continue
+                if self._last_ftlp_ts is not None and (now - self._last_ftlp_ts) < self.FASTEST_LAP_COOLDOWN_S:
+                    continue
+                self._last_ftlp_ts = now
+                self._last_ftlp_sig = sig
+                driver = str(ev.get("driver") or "A rival")
+                lap_str = str(ev.get("lap_time_str") or f"{ev.get('lap_time_s')}s")
+                cue = f"[RACE EVENT] New fastest lap set by {driver}: {lap_str}. Give a brief radio note."
+                if log:
+                    log(f"[Event] {cue}")
+                arbiter.submit(cue, Priority.CHATTER, ttl_s=10.0, key="race:fastest_lap")
+                submitted_keys.append("race:fastest_lap")
+
+            elif code in ("DTSV", "SGSV"):
+                if not is_race or not ev.get("is_player"):
+                    continue
+                if code == "DTSV":
+                    desc = "Drive-through penalty served"
+                else:
+                    stop_s = ev.get("stop_time_s")
+                    if stop_s is not None:
+                        stop_txt = f"{stop_s:g}"
+                        desc = f"{stop_txt}-second stop-go penalty served"
+                    else:
+                        desc = "Stop-go penalty served"
+                cue = f"[RACE EVENT] {desc}. Confirm cleanly in one short radio sentence."
+                if log:
+                    log(f"[Event] {cue}")
+                arbiter.submit(cue, Priority.CHATTER, ttl_s=10.0, key="race:penalty_served")
+                submitted_keys.append("race:penalty_served")
+
+        return submitted_keys
 
 
 def handle_race_lifecycle_transition(
@@ -1126,6 +1318,7 @@ class LiveSessionRunner:
                             "sustained_hot_tyre_ticks": 0,
                             "sustained_hot_brake_ticks": 0,
                             "first_tick": True,
+                            "event_dispatcher": RaceEventDispatcher(),
                         }
 
                         async def alert_watcher() -> None:
@@ -1239,6 +1432,8 @@ class LiveSessionRunner:
                                 if snap.session_ended:
                                     alert_monitor.evaluate_categorized(snap)
                                     bridge.pop_completed_lap()
+                                    bridge.pop_race_events()
+                                    watcher_state["event_dispatcher"].reset()
                                     watcher_state["prev_od_action"] = ""
                                     watcher_state["sustained_hot_tyre_ticks"] = 0
                                     watcher_state["sustained_hot_brake_ticks"] = 0
@@ -1313,12 +1508,17 @@ class LiveSessionRunner:
 
                                 urgent_cues, normal_cues = alert_monitor.evaluate_categorized(snap)
                                 for cue_text in urgent_cues:
+                                    cue_key = _alert_cue_key(cue_text)
+                                    if cue_key == "race:red_flag":
+                                        watcher_state["event_dispatcher"].note_safety_alert(red_flag=True)
+                                    elif cue_key in ("race:safety_car", "race:vsc"):
+                                        watcher_state["event_dispatcher"].note_safety_alert(safety_car=True)
                                     controller.log(f"[URGENT] {cue_text}")
                                     arbiter.submit(
                                         cue_text,
                                         Priority.URGENT,
                                         ttl_s=10.0,
-                                        key=_alert_cue_key(cue_text),
+                                        key=cue_key,
                                     )
                                 for cue_text in normal_cues:
                                     controller.log(f"[Alert] {cue_text}")
@@ -1327,6 +1527,18 @@ class LiveSessionRunner:
                                         Priority.ALERT,
                                         ttl_s=30.0,
                                         key=_alert_cue_key(cue_text),
+                                    )
+
+                                race_events = bridge.pop_race_events()
+                                if race_events:
+                                    watcher_state["event_dispatcher"].process(
+                                        race_events,
+                                        arbiter,
+                                        session_type=live_sess_t,
+                                        session_ended=snap.session_ended,
+                                        paused=snap.paused,
+                                        on_track=snap.on_track,
+                                        log=controller.log,
                                     )
 
                                 if is_race_live and snap.active and not snap.paused and snap.on_track:
